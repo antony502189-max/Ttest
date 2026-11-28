@@ -5,8 +5,6 @@ import subprocess
 from pathlib import Path
 from uuid import UUID
 
-from sqlalchemy.dialects import postgresql
-
 from app.models import Listing
 from app.repositories.ai_fact_quality import source_freshness_predicate
 from app.repositories.ai_fact_snapshots import CapturedParserSnapshot
@@ -15,6 +13,7 @@ from app.schemas.ai_fact_bridge import BridgeReference
 from app.services.ai_fact_quality import FactQualityPolicy
 from app.services.ai_hard_matching import HardMatchPlan
 from app.services.ai_pisocompartido_price import prepare_price
+from sqlalchemy.dialects import postgresql
 
 
 def consistent_source_join(source_ids=()):
