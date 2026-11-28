@@ -358,7 +358,9 @@ def municipality_filter(codes: tuple[str, ...]):
         )
         unique.update(unique_municipality_aliases(code))
     province = province_code_expression()
-    city = func.trim(func.translate(func.lower(Listing.city), CITY_ACCENTS, CITY_BASE_LETTERS))
+    city = func.trim(func.regexp_replace(
+        func.translate(func.lower(Listing.city), CITY_ACCENTS, CITY_BASE_LETTERS), r"[ _]+", " ", "g",
+    ))
     return or_(false(), *(and_(province == code, city.in_(sorted(aliases))) for code, aliases in by_province.items()),
                and_(province.is_(None), city.in_(sorted(unique))))
 

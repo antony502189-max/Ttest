@@ -247,7 +247,7 @@ async def test_basic_catalog_query_includes_both_publishers_and_ranks_whole_unit
                      initials="SH", email_verified=True)
         db.add(owner)
         await db.flush()
-        studio, apartment, room, stale, wrong_city, _holiday = [
+        studio, apartment, room, stale, other_city, _holiday = [
             await _seed_listing_with_gallery(db, owner, mode, name)
             for name, mode in (("studio", "long"), ("apartment", "long"), ("room", "long"),
                                ("stale", "long"), ("wrong-city", "long"), ("holiday", "holiday"))
@@ -256,7 +256,8 @@ async def test_basic_catalog_query_includes_both_publishers_and_ranks_whole_unit
         apartment.room_type = stale.room_type = ONE_BEDROOM
         room.room_type = ROOM
         room.monthly_price = 500
-        wrong_city.city = "Madrid"
+        other_city.city = "santa_cruz_de_tenerife_capital"
+        other_city.province_code = "38"
         room.is_external = apartment.is_external = stale.is_external = True
         for listing, observed in ((room, now), (apartment, now), (stale, now - timedelta(days=2))):
             db.add(ExternalListingSource(source_name="synthetic", external_id=str(listing.id),
@@ -275,6 +276,9 @@ async def test_basic_catalog_query_includes_both_publishers_and_ranks_whole_unit
     only_room = await query.query_candidate(subject, current, budgeted, request)
     assert only_room.cards.total == 1
     assert [item.id for item in only_room.cards.items] == [str(room.id)]
+    santa_cruz = apply_patch(current, housing_patch("Ищу комнату в Санта-Крус-де-Тенерифе", current, sessions.vocabulary))
+    city_results = await query.query_candidate(subject, current, santa_cruz, request)
+    assert [item.id for item in city_results.cards.items] == [str(other_city.id)]
     async with SessionLocal.begin() as db:
         await db.execute(update(AISearchSession).where(AISearchSession.id == current.session_id).values(
             version=candidate.version, criteria=candidate.criteria.model_dump(mode="json", exclude_none=True)))
