@@ -6,11 +6,24 @@ conversion. Missing price is not a verified budget match.
 """
 from decimal import Decimal
 
-from sqlalchemy import and_, func, or_, select, true
+from sqlalchemy import and_, case, func, or_, select, true
 from sqlalchemy.sql.elements import ColumnElement
 
 from ..models import Listing, User
+from ..rental_classification import ONE_BEDROOM, ROOM, ROOM_TYPES, SHARED_ROOM, STUDIO
 from ..schemas.ai_search_intent import SearchIntent
+from ..spain_islands import ISLAND_MUNICIPALITIES
+from ..spain_provinces import province_code_expression
+from .listings import municipality_filter
+
+PUBLIC_CATALOG_FIELDS = frozenset({"rental_mode", "budget", "geography", "accommodation"})
+PUBLIC_ROOM_TYPES = {
+    "room": {ROOM},
+    "shared_room": {SHARED_ROOM},
+    "studio": {STUDIO},
+    "one_bedroom": {ONE_BEDROOM},
+    "apartment": {ONE_BEDROOM, STUDIO},
+}
 
 
 def source_owner_eligible():
@@ -35,3 +48,42 @@ def current_card_values_predicate(intent: SearchIntent, *, columns=None):
             columns.source_price_is_from.is_not(True), or_(columns.source_price_currency.is_(None),
                 func.upper(func.trim(columns.source_price_currency)).in_(["EUR", "\u20ac"]))))
     return and_(*conditions)
+
+
+def is_public_catalog_intent(intent: SearchIntent) -> bool:
+    hard = {name for name in type(intent.criteria).model_fields
+            if (criterion := getattr(intent.criteria, name)) is not None and criterion.strength == "hard"}
+    geography, accommodation = intent.criteria.geography, intent.criteria.accommodation
+    if not hard or not hard <= PUBLIC_CATALOG_FIELDS:
+        return False
+    if geography and geography.strength == "hard" and geography.value.zone_id is not None:
+        return False
+    return not (accommodation and accommodation.strength == "hard" and accommodation.value.kind == "catalog_other")
+
+
+def public_catalog_values_predicate(intent: SearchIntent):
+    """Match basic criteria against current published fields, without inventing optional facts."""
+    criteria = intent.criteria
+    predicates = [current_card_values_predicate(intent)]
+    if criteria.geography and criteria.geography.strength == "hard":
+        place = criteria.geography.value
+        if place.municipality_code:
+            predicates.append(municipality_filter((place.municipality_code,)))
+        elif place.island:
+            predicates.append(municipality_filter(ISLAND_MUNICIPALITIES[place.island]))
+        else:
+            predicates.append(province_code_expression() == place.province_code)
+    if criteria.accommodation and criteria.accommodation.strength == "hard":
+        property_type = criteria.accommodation.value
+        kinds = property_type.alternatives or (property_type.kind,)
+        categories = sorted(set().union(*(PUBLIC_ROOM_TYPES[kind] for kind in kinds)))
+        predicates.append(Listing.room_type.in_(categories))
+    return and_(*predicates)
+
+
+def apartment_result_priority(intent: SearchIntent):
+    accommodation = intent.criteria.accommodation
+    if (accommodation and accommodation.strength == "hard"
+            and accommodation.value.alternatives == ("apartment", "room", "shared_room")):
+        return case((Listing.room_type.in_(sorted(ROOM_TYPES)), 1), else_=0)
+    return None

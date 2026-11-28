@@ -35,7 +35,7 @@ def install_catalog_guard(app, health):
 
 class GuardedCards(VerifiedCardSearch):
     def __init__(self, pipeline, sessions, *, signing_key, health):
-        super().__init__(pipeline, sessions, signing_key=signing_key)
+        super().__init__(pipeline, sessions, signing_key=signing_key, public_catalog="guest_snapshot")
         self.health = health
 
     def ticket(self):

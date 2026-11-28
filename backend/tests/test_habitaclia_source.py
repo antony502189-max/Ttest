@@ -278,6 +278,28 @@ def test_habitaclia_accepts_one_bedroom_whole_home() -> None:
         asyncio.run(source.close())
 
 
+def test_habitaclia_keeps_structured_bedrooms_when_primary_state_omits_them(monkeypatch) -> None:
+    source = HabitacliaSource()
+    url = "https://www.habitaclia.com/i54975000000055.htm"
+    document = """
+      <script type="application/ld+json">{
+        "@type": "Apartment", "name": "Apartamento en alquiler", "description": "Oferta disponible.",
+        "numberOfBedrooms": 1,
+        "address": {"addressLocality": "Garachico", "addressRegion": "Santa Cruz de Tenerife"}
+      }</script>
+      <strong>780 €/mes</strong>
+    """
+    monkeypatch.setattr(source, "_public_listing_state", lambda *_: {
+        "summary": {"location": {"municipality": "Garachico", "province": "Santa Cruz de Tenerife"}},
+        "property": {"propertyType": "flat"},
+    })
+    try:
+        item = source.normalize_listing(source.parse_listing(document, url), url)
+        assert item is not None and (item.room_type, item.bedroom_count) == ("Apartamento de 1 dormitorio", 1)
+    finally:
+        asyncio.run(source.close())
+
+
 def test_habitaclia_rejects_multi_bedroom_whole_home() -> None:
     source = HabitacliaSource()
     try:

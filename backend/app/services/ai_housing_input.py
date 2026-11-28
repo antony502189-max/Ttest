@@ -79,8 +79,23 @@ ACCOMMODATION = {
                     "one-bedroom apartment", "piso de un dormitorio", "un piso de un dormitorio",
                     "квартира с 1 спальней", "квартиру с 1 спальней", "квартиры с 1 спальней"),
     "apartment": ("an apartment", "a flat", "apartments", "apartment", "flats", "flat",
+                  "an entire apartment", "entire apartment", "entire apartments", "a whole apartment", "whole apartment",
+                  "whole apartments", "an entire flat", "entire flat", "a whole flat", "whole flat", "whole flats",
+                  "only an apartment", "only apartments", "only a flat", "apartment only", "flat only",
+                  "only an entire apartment", "only a whole apartment", "only whole apartments", "only a whole flat",
+                  "whole apartment only", "entire apartment only",
                   "un piso", "un apartamento", "pisos", "piso", "apartamentos", "apartamento",
-                  "целую квартиру", "отдельную квартиру", "квартира", "квартиру", "квартиры", "квартир"),
+                  "un piso entero", "piso entero", "un apartamento entero", "apartamento entero",
+                  "un piso completo", "piso completo", "un apartamento completo", "apartamento completo",
+                  "solo un piso", "solo un apartamento", "solo pisos", "solo apartamentos",
+                  "pisos enteros", "pisos completos", "apartamentos enteros", "apartamentos completos",
+                  "solo un piso entero", "solo un apartamento completo", "solo pisos enteros", "solo apartamentos completos",
+                  "целая квартира", "целую квартиру", "целые квартиры",
+                  "отдельная квартира", "отдельную квартиру", "отдельные квартиры", "отдельных квартир",
+                  "только квартира", "только квартиру", "только квартиры", "только отдельная квартира",
+                  "только отдельную квартиру", "только отдельные квартиры", "только целую квартиру", "только целая квартира",
+                  "квартира целиком", "квартиру целиком", "квартира", "квартиру", "квартиры", "квартир",
+                  "апартаменты", "апартаментов"),
 }
 # The voice model can emit a Cyrillic Т followed by Latin letters in Tenerife.
 # Accept equivalent characters only in this known island name.
@@ -106,7 +121,8 @@ AMENITIES = {"wifi": ("wifi", "wi-fi", "вайфай"), "internet": ("internet",
              "parking": ("parking", "aparcamiento", "парковка", "парковкой"),
              "lift": ("lift", "elevator", "ascensor", "лифт", "лифтом"),
              "air_conditioning": ("air conditioning", "aire acondicionado", "кондиционер", "кондиционером")}
-REMOVALS = {"budget": ("budget", "presupuesto", "бюджет", "ограничение бюджета", "ограничения бюджета"),
+REMOVALS = {"budget": ("budget", "presupuesto", "бюджет", "бюджета",
+                      "ограничение бюджета", "ограничения бюджета", "ограничений по бюджету", "лимита по бюджету"),
             "geography": ("location", "ubicación", "место", "местоположение"),
             "party": ("party", "жильцов", "состав жильцов"),
             "pets": ("pets", "mascotas", "животных"),
@@ -217,7 +233,11 @@ def housing_patch(text, current, vocabulary):
             continue
         matched = None
         for name, words in REMOVALS.items():
-            verbs = r"(?:remove(?: the)?|quita|убери|без)" if name in {"budget", "pets"} else r"(?:remove(?: the)?|quita|убери)"
+            verbs = r"(?:remove(?: the)?|quita|убери)"
+            if name == "budget":
+                verbs = r"(?:remove(?: the)?|without(?: a)?|no|quita|sin|убери|без)"
+            elif name == "pets":
+                verbs = r"(?:remove(?: the)?|quita|убери|без)"
             matched = take(verbs + " " + _alternatives(words) + r"(?: limit)?")
             if not matched:
                 matched = take(_alternatives(words) + r" (?:is not necessary|не обязателен|не обязательна|не нужен|не нужна)")
@@ -240,7 +260,9 @@ def housing_patch(text, current, vocabulary):
             if accommodation:
                 kind, end = accommodation
                 kinds = {kind}
+                has_explicit_alternatives = False
                 while (separator := re.match(r"\s+" + ALTERNATIVE + r"\s+", remaining[end:])):
+                    has_explicit_alternatives = True
                     end += separator.end()
                     alternative = accommodation_at(remaining[end:])
                     if alternative is None:
@@ -248,6 +270,8 @@ def housing_patch(text, current, vocabulary):
                     alternate_kind, length = alternative
                     kinds.add(alternate_kind)
                     end += length
+                if kind == "apartment" and not has_explicit_alternatives:
+                    kinds.update(("room", "shared_room"))
                 put("accommodation", {"kind": "any_of", "alternatives": sorted(kinds)} if len(kinds) > 1 else {"kind": kind})
                 remaining = remaining[end:]
                 strength = "hard"

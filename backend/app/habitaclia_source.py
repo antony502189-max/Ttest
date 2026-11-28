@@ -26,7 +26,7 @@ from .external_sources import (
     clean,
     public_mapping,
 )
-from .rental_classification import property_type
+from .rental_classification import property_type, structured_bedroom_count
 
 _HREF = re.compile(r"""href=["']([^"']+)["']""", re.IGNORECASE)
 _LEGACY_LISTING_VALUE = re.compile(
@@ -448,10 +448,12 @@ class HabitacliaSource(ExternalListingSource):
                     "province": clean(location.get("province")),
                     "area": clean(location.get("district")),
                     "property_type": "studio" if unit.get("propertySubtype") == "studio" else unit.get("propertyType"),
-                    "bedroom_count": unit.get("rooms"),
                     "operation": transaction.get("type"),
                 }
             )
+            rooms = unit.get("rooms")
+            if structured_bedroom_count(rooms) is not None or structured_bedroom_count(data.get("bedroom_count")) is None:
+                data["bedroom_count"] = rooms
             # Do not turn approximate public map/viewport state into a pin.
             # The primary displayed price still supplies the advertised cadence.
 

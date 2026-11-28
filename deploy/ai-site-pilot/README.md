@@ -227,14 +227,23 @@ nginx allowlist/CSP не расширяются. Labels не содержат au
 `ttest-pilot-catalog-refresh.timer` запускает `refresh_catalog.py` раз в30минут.
 Host runner использует immutable `/demo-input/catalog.json` только как список
 исходных listing/source ID (13 на09.11); seed marker/подписи не заменяются.
-Read-only repeatable-read SQL через primary postgres получает только уже
-импортированные eligible public records той же группы. Нового crawl/discovery,
-контактов, raw HTML и provider IO нет. Backend по-прежнему не подключён к primary DB.
+Read-only repeatable-read SQL через primary postgres обновляет записи
+подтверждённой группы и отдельную копию публичного каталога для базового поиска.
+Копия использует условия видимости обычной выдачи. Для импортированных
+объявлений действуют действующий статус источника и проверка свежести за 24 часа.
+Идентификаторы подтверждённой группы исключены из этой копии. Она хранит поля
+карточки и публичной карты под служебным владельцем. Внутри одного обновления
+отсутствующие карточки удаляются из копии. Лимит в 10 000 записей проверяется
+целиком, чтобы частичная выдача не публиковалась как полная. Данные владельцев,
+контакты, точные адреса и сырые страницы в копию не переносятся. Backend работает
+со своей базой данных. Копия перестаёт участвовать в поиске через 75 минут без
+нового снимка. Обновление только подтверждённой группы очищает старую копию.
 
 В `/srv/112233-ai-site-pilot-20261108/catalog-refresh` устанавливаются
 `refresh_catalog.py`, `backend/pilot/refresh.py` как `refresh.py` и
 `deploy/ai-text-demo/export_public.py`. Units устанавливаются в `/etc/systemd/system`;
-после `daemon-reload` сначала проверить one-shot service, затем включить timer.
+После обновления совместимого backend и этих файлов проверить one-shot service,
+включая `public_search_records` в журнале, затем включить timer.
 Исходные реальные `last_success_at` сохраняются; receipt старше10минут, чужой
 cohort/mapping, rollback и несовместимая цена отклоняются. Минимальный receipt
 наблюдения меняет generation фактов только при новом upstream observation;
@@ -248,4 +257,5 @@ TTL последнего успешного snapshot; исходный24h gate �
 runner требует контроля systemd failures. При остановке/rollback сначала
 `systemctl disable --now ttest-pilot-catalog-refresh.timer`, затем остановить service;
 не возвращать старые timestamps, seed или journals. Сохранять отдельный DB/state
-backup до первого обновления. Новые IDs требуют отдельного согласования.
+backup до первого обновления. Новые IDs подтверждённой группы требуют
+отдельного согласования.

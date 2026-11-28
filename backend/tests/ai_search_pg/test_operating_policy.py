@@ -256,7 +256,7 @@ async def test_missing_period_then_corrected_customer_transcript(store, pg):
     assert completed.operation.receipt.count == 3
     assert query.calls == 1 and await usage(pg, subject) == (1, 0)
     result = await store.result(subject, completed.operation.receipt.result_ref)
-    assert result.intent.criteria.accommodation.value.kind == "apartment"
+    assert result.intent.criteria.accommodation.value.alternatives == ("apartment", "room", "shared_room")
     assert result.intent.criteria.geography.value.island == "tenerife"
 
 
