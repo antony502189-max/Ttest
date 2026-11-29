@@ -233,7 +233,7 @@ async def test_clarification_is_terminal_replayable_and_free_without_partial_int
     assert await store.get(subject, snapshot.intent.session_id) == snapshot
 
 
-async def test_missing_period_then_corrected_customer_transcript(store, pg):
+async def test_unspecified_budget_then_inferred_monthly_customer_transcript(store, pg):
     from pilot.entry import LocalHousingParser
 
     async def readiness():
@@ -242,7 +242,7 @@ async def test_missing_period_then_corrected_customer_transcript(store, pg):
     subject, snapshot, _, gate, query, _ = await configured(store)
     service = TextSearchExecution(store, LocalHousingParser(readiness, store.vocabulary), gate, query)
     payload = ListingCardSearchRequest()
-    incomplete = "Найти квартиру на Тенерифе до 700 евро"
+    incomplete = "Найти квартиру на Тенерифе до 700"
     attempt = operation(snapshot, incomplete)
     failed = await service.execute(subject, attempt, incomplete, payload)
     assert failed.operation.failure_code == "CLARIFY_BUDGET_PERIOD"
@@ -251,13 +251,16 @@ async def test_missing_period_then_corrected_customer_transcript(store, pg):
     replay = await service.execute(subject, attempt, incomplete, payload)
     assert replay.replay and replay.clarification == failed.clarification
 
-    corrected = "Найти квартиру до 700 евро в месяц на Tenerife"
+    corrected = "Найти квартиру до 700 евро на Tenerife"
     completed = await service.execute(subject, operation(snapshot, corrected), corrected, payload)
     assert completed.operation.receipt.count == 3
     assert query.calls == 1 and await usage(pg, subject) == (1, 0)
     result = await store.result(subject, completed.operation.receipt.result_ref)
     assert result.intent.criteria.accommodation.value.alternatives == ("apartment", "room", "shared_room")
     assert result.intent.criteria.geography.value.island == "tenerife"
+    assert result.intent.criteria.budget.value.model_dump(mode="json") == {
+        "amount": "700", "currency": "EUR", "period": "monthly",
+    }
 
 
 async def test_corrected_full_request_binds_question_owner_session_and_version(store, pg):

@@ -115,7 +115,10 @@ NUMBERS.update({word: i for i, word in enumerate(["cero", "uno", "dos", "tres", 
 NUMBERS.update({"ноль": 0, "двое": 2, "два": 2, "две": 2, "одна": 1, "одной": 1, "одним": 1})
 BUDGET_PREFIX = r"(?:under|(?:for )?up to|budget up to|no more than|at most|hasta|menos de|máximo|maximo|до|бюджет до|не дороже|не больше|максимум)"
 ALTERNATIVE = r"(?:or|или|либо|o)"
-BUDGET_AMOUNT = r"(?:€\s*)?([1-9][0-9]{0,5}(?:[.,][0-9]{1,2})?)(?: ?(?:euros?|eur|евро|€))?"
+BUDGET_NUMBER = r"([1-9][0-9]{0,5}(?:[.,][0-9]{1,2})?)"
+EURO = r"(?:euros?|eur|евро|€)"
+BUDGET_AMOUNT = rf"(?:€\s*)?{BUDGET_NUMBER}(?: ?{EURO})?"
+BUDGET_AMOUNT_WITH_CURRENCY = rf"(?:€\s*{BUDGET_NUMBER}|{BUDGET_NUMBER}\s*{EURO})"
 NUMBER_PATTERN = re.compile(r"(?<![\w-])(?:" + "|".join(re.escape(v) for v in sorted(NUMBERS, key=len, reverse=True)) + r")(?![\w-])")
 AMENITIES = {"wifi": ("wifi", "wi-fi", "вайфай"), "internet": ("internet", "интернет", "интернетом"),
              "parking": ("parking", "aparcamiento", "парковка", "парковкой"),
@@ -181,7 +184,8 @@ def housing_patch(text, current, vocabulary):
               r"(?:я )?ищу|найди(?:те)?(?: мне)?|найти|снять|(?:мне )?(?:нужна|нужен|нужно|нужны)|подбери(?:те)?(?: мне)?|"
               r"(?:я )?хочу|(?:я )?бы хотел(?:а)? (?:снять|найти)|(?:как|можно) (?:снять|найти)|"
               r"покажи(?:те)?(?: мне)?|теперь|now|ahora)")
-    remaining = re.sub(r"^(?:" + prefix + r"\s+)+", "", remaining)
+    search_prefix = re.compile(r"^(?:" + prefix + r"\s+)+")
+    remaining = search_prefix.sub("", remaining)
     changes, removed, amenity_values = {}, set(), []
     strength = "hard"
     party_counts = {}
@@ -217,11 +221,12 @@ def housing_patch(text, current, vocabulary):
         return None
 
     iterations = 0
+    clause_separator = re.compile(r"^(?:\s*[,;.]\s*(?:(?:and|и|y)\s+)?|\s+(?:(?:and|и|y)\s+)?)")
     while remaining:
         iterations += 1
         if iterations > 60:
             clarification()
-        delimiter = re.match(r"^(?:\s*[,;.]\s*(?:(?:and|и|y)\s+)?|\s+(?:(?:and|и|y)\s+)?)", remaining)
+        delimiter = clause_separator.match(remaining)
         if delimiter:
             remaining = remaining[delimiter.end():]
             if not remaining:
@@ -277,12 +282,17 @@ def housing_patch(text, current, vocabulary):
                 strength = "hard"
                 continue
         if not matched:
-            # Period must be explicit. No monthly/nightly conversion or mode inference.
+            # Explicit cadence takes precedence over the monthly default.
             for period, words in PERIODS.items():
                 matched = take(BUDGET_PREFIX + " " + BUDGET_AMOUNT + r"\s*" + _alternatives(words))
                 if matched:
                     put("budget", {"amount": matched[1].replace(",", "."), "currency": "EUR", "period": period})
                     break
+        if not matched:
+            matched = take(BUDGET_PREFIX + " " + BUDGET_AMOUNT_WITH_CURRENCY)
+            if matched:
+                amount = matched[1] or matched[2]
+                put("budget", {"amount": amount.replace(",", "."), "currency": "EUR", "period": "monthly"})
         if not matched:
             matched = take(r"(?:(?:in|en|в) )?(?:province|provincia de|провинция|провинции) (" + PROVINCE_PATTERN + r")")
             if matched:
@@ -429,6 +439,18 @@ def housing_patch(text, current, vocabulary):
                 if matched:
                     put("smoking", {"scope": scope})
                     break
+        if not matched:
+            # Accept a complete, unambiguous municipality name without a
+            # preposition once all ordinary condition forms have had priority.
+            matched = take("(" + CITY_PATTERN + ")")
+            if matched:
+                code = CITY_CODES[matched[1]]
+                put("geography", {"province_code": code[:2], "municipality_code": code})
+                if iterations == 1:
+                    # "Adeje, find me a room" is also a complete request.
+                    remaining = search_prefix.sub("", clause_separator.sub("", remaining[matched.end():]))
+                    strength = "hard"
+                    continue
         if not matched:
             clarification(_unrecognized_reason(remaining))
         remaining = remaining[matched.end():]

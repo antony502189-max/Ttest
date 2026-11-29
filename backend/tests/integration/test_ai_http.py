@@ -128,7 +128,7 @@ async def test_local_compound_voice_refinement_and_missing_coverage_keep_real_ht
         calls = 0
         async def transcribe(self, _audio, _media):
             self.calls += 1
-            return "мне нужна комната до 700 евро в месяц, с мебелью и с включёнными счетами"
+            return "мне нужна комната до 700 евро, с мебелью и с включёнными счетами"
     def no_provider(*_args, **_kwargs):
         raise AssertionError("local voice must not access provider approval, key or transport")
     monkeypatch.setattr(entry, "approved", no_provider)
@@ -154,7 +154,7 @@ async def test_local_compound_voice_refinement_and_missing_coverage_keep_real_ht
         assert created.status_code == 200, created.text
         sid = created.json()["intent"]["session_id"]
         invalid = {"idempotency_key": str(uuid4()), "session_id": sid, "expected_version": 0,
-            "text": "комната до 700 евро"}
+            "text": "комната до 700"}
         for replay in (False, True):
             rejected = await client.post("/api/v1/ai-search/query", json=invalid)
             assert rejected.status_code == 200
@@ -181,7 +181,7 @@ async def test_local_compound_voice_refinement_and_missing_coverage_keep_real_ht
         assert current["budget"]["value"]["amount"] == "500"
         assert current["accommodation"]["value"]["kind"] == "room" and current["furnished"]["value"] and current["bills_included"]["value"]
         committed = (await client.get(f"/api/v1/ai-search/results/{reference}")).json()["intent"]["criteria"]
-        assert committed["budget"]["value"]["amount"] == "700"
+        assert committed["budget"]["value"] == {"amount": "700", "currency": "EUR", "period": "monthly"}
         missing = await client.post("/api/v1/ai-search/query", json={"idempotency_key": str(uuid4()),
             "session_id": sid, "expected_version": 2, "text": "2 adults, 0 children", "search": {"limit": 6}})
         assert missing.json()["operation"]["failure_code"] == "SOURCE_COVERAGE_UNAVAILABLE", missing.text
