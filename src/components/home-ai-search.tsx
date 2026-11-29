@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { AudioLines, Mic, Search, X } from 'lucide-react'
 import { useLocation, useNavigate } from 'react-router'
 import { ApiError, type AIAuthority } from '@/api/client'
@@ -19,7 +19,7 @@ import { Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, Di
 import '@/home-ai-search.css'
 import { pilotInput } from '@/lab/pilot-input'
 import { AIResultMap as PublicAIMap } from '@/lab/ai-synthetic-map'
-import { readAIContinuation, storeAIContinuation } from '@/api/ai-continuation'
+import { aiConversationGeneration, forgetDiscardedAISession, readAIContinuation, readDiscardedAISession, storeAIContinuation, subscribeToAIConversation } from '@/api/ai-continuation'
 
 const clarificationMessages: Readonly<Record<string, string>> = {
   budget_period: 'Indica si el presupuesto es por noche, semana o mes.',
@@ -57,18 +57,19 @@ export function HomeAISearch({ homeMode, initialRentalMode, inputPolicy }: { hom
   const { currentUser } = useApp()
   const location = useLocation()
   const navigate = useNavigate()
+  const generation = useSyncExternalStore(subscribeToAIConversation, aiConversationGeneration)
   const registered = publicAI && import.meta.env.VITE_AI_REGISTERED_SEARCH === '1' && Boolean(currentUser)
   // Only the explicit registration return opens the former guest snapshot.
   // It remains read/save-only under that authority, never an auth conversation.
   const guestReturn = registered && new URLSearchParams(location.search).get('ai') === 'save' && Boolean(readAIContinuation('public-guest'))
   const authority: AIAuthority | undefined = registered && !guestReturn ? 'registered' : publicAI ? 'public-guest' : undefined
   const identity = authority === 'registered' ? `registered:${currentUser!.id}` : publicAI ? 'public-guest' : currentUser?.id ?? 'guest'
-  return <AISearchPanel key={`${currentUser?.id ?? 'guest'}:${identity}`} identity={identity} authority={authority} continuationOnly={guestReturn}
+  return <AISearchPanel key={`${currentUser?.id ?? 'guest'}:${identity}:${generation}`} identity={identity} generation={generation} authority={authority} continuationOnly={guestReturn}
     onRegisteredSearch={() => { const query = new URLSearchParams(location.search); query.delete('ai'); navigate({ pathname: location.pathname, search: query.toString() }, { replace: true }) }}
     homeMode={homeMode} initialRentalMode={publicAI ? 'long' : initialRentalMode} inputPolicy={publicAI ? pilotInput : inputPolicy} />
 }
 
-function AISearchPanel({ homeMode, identity, initialRentalMode, inputPolicy, authority, continuationOnly, onRegisteredSearch }: { homeMode: RentalMode; identity: string; initialRentalMode?: RentalMode; inputPolicy?: AIInputPolicy; authority?: AIAuthority; continuationOnly?: boolean; onRegisteredSearch: () => void }) {
+function AISearchPanel({ homeMode, identity, generation, initialRentalMode, inputPolicy, authority, continuationOnly, onRegisteredSearch }: { homeMode: RentalMode; identity: string; generation: number; initialRentalMode?: RentalMode; inputPolicy?: AIInputPolicy; authority?: AIAuthority; continuationOnly?: boolean; onRegisteredSearch: () => void }) {
   const ResultMap = publicAI && authority !== 'registered' ? PublicAIMap : AIResultMap
   const { t } = useI18n()
   const [enabled, setEnabled] = useState(false)
@@ -108,7 +109,7 @@ function AISearchPanel({ homeMode, identity, initialRentalMode, inputPolicy, aut
   const [notice, setNotice] = useState('')
   const flight = useRef<AbortController | null>(null)
   const lock = useRef(false)
-  const command = useRef<{ key: string; source: AISession | null; mode?: RentalMode; purpose: 'search' | 'new' } | null>(null)
+  const command = useRef<{ key: string; source: AISession | null; discardedId?: string; mode?: RentalMode; purpose: 'search' | 'new' } | null>(null)
   const [changingSession, setChangingSession] = useState(false)
   const [restoring, setRestoring] = useState(true)
   const [restoreFailed, setRestoreFailed] = useState(false)
@@ -170,7 +171,7 @@ function AISearchPanel({ homeMode, identity, initialRentalMode, inputPolicy, aut
               ? coverageNotice : 'Este intento no se completó. Puedes revisar el texto e intentarlo de nuevo.')
             setNotice(failedNotice)
             operationLocator.current = null
-            storeAIContinuation(identity, { sessionId: saved.sessionId })
+            storeAIContinuation(identity, { sessionId: saved.sessionId }, generation)
           }
         }
         const owned = await getAISession(saved.sessionId, controller.signal, authority)
@@ -190,7 +191,7 @@ function AISearchPanel({ homeMode, identity, initialRentalMode, inputPolicy, aut
           setPagingAvailable(true); setResultInvalid(false)
         }
         operationLocator.current = null
-        storeAIContinuation(identity, { sessionId: saved.sessionId, ...(resultRef ? { resultRef } : {}) })
+        storeAIContinuation(identity, { sessionId: saved.sessionId, ...(resultRef ? { resultRef } : {}) }, generation)
         setRestoreFailed(false)
         setNotice(failedNotice)
       } catch (error) {
@@ -201,7 +202,7 @@ function AISearchPanel({ homeMode, identity, initialRentalMode, inputPolicy, aut
             setRestoreFailed(true)
             setNotice('No se pudo actualizar el diálogo. Conservamos tu búsqueda. Reintenta la sincronización.')
           } else {
-            storeAIContinuation(identity, null)
+            storeAIContinuation(identity, null, generation)
             operationLocator.current = null
             // No cached cards or substitution of the editable intent for a
             // failed committed-result read. Explicit new search stays available.
@@ -213,16 +214,20 @@ function AISearchPanel({ homeMode, identity, initialRentalMode, inputPolicy, aut
       }
     })()
     return () => controller.abort()
-  }, [identity, restoreEpoch, authority])
+  }, [identity, restoreEpoch, authority, generation])
 
   useEffect(() => {
     if (!restoring && !restoreFailed) storeAIContinuation(identity, session && !needsConversation
       ? { sessionId: session.intent.session_id, ...(result && pagingAvailable ? { resultRef: result.ref } : {}),
-        ...(operationLocator.current ? { operation: operationLocator.current } : {}) } : null)
-  }, [identity, restoring, restoreFailed, session, result, pagingAvailable, needsConversation, pending])
+        ...(operationLocator.current ? { operation: operationLocator.current } : {}) } : null, generation)
+  }, [identity, restoring, restoreFailed, session, result, pagingAvailable, needsConversation, pending, generation])
 
   useEffect(() => {
     const controller = new AbortController()
+    const cancelRequests = () => {
+      controller.abort(); flight.current?.abort(); syncFlight.current?.abort(); transcription.current?.abort()
+    }
+    window.addEventListener('pagehide', cancelRequests)
     void aiCapabilities(controller.signal, authority).then(value => {
       if (!controller.signal.aborted) {
         setEnabled(value.text === true); setMapEnabled(value.map === true); setVoiceEnabled(value.voice === true)
@@ -230,7 +235,7 @@ function AISearchPanel({ homeMode, identity, initialRentalMode, inputPolicy, aut
         setSessionRecoveryEnabled(value.session_recovery === true)
       }
     }).catch(() => { /* Ordinary search stays available when capability lookup fails. */ })
-    return () => { controller.abort(); flight.current?.abort(); syncFlight.current?.abort(); transcription.current?.abort() }
+    return () => { window.removeEventListener('pagehide', cancelRequests); cancelRequests() }
   }, [authority])
 
   const budget = result?.committed.intent.criteria.budget
@@ -297,12 +302,27 @@ function AISearchPanel({ homeMode, identity, initialRentalMode, inputPolicy, aut
 
   async function changeSession(source: AISession | null, signal: AbortSignal, purpose: 'search' | 'new', mode?: RentalMode) {
     // Preserve exact key, source and version through ambiguous HTTP failures.
-    const attempt = command.current ?? { key: crypto.randomUUID(), source, mode, purpose }
-    command.current = attempt
+    let attempt = command.current
+    if (!attempt) {
+      let discardedId = source ? null : readDiscardedAISession(identity)
+      if (discardedId) {
+        // This owned snapshot only supplies the version for the reset. It is never rendered.
+        try { source = await getAISession(discardedId, signal, authority) }
+        catch (error) {
+          if (!unavailable(error)) throw error
+          forgetDiscardedAISession(identity, discardedId, generation)
+          discardedId = null
+        }
+      }
+      signal.throwIfAborted()
+      attempt = { key: crypto.randomUUID(), source, discardedId: discardedId ?? undefined, mode, purpose }
+      command.current = attempt
+    }
     setChangingSession(true)
     const fresh = attempt.source
       ? await resetAISession(attempt.source, attempt.key, signal, attempt.mode, authority)
       : await createAISession(attempt.key, signal, attempt.mode, authority)
+    if (attempt.discardedId) forgetDiscardedAISession(identity, attempt.discardedId, generation)
     forgetCommand()
     setSessionLimitReached(false)
     return fresh
@@ -318,7 +338,12 @@ function AISearchPanel({ homeMode, identity, initialRentalMode, inputPolicy, aut
   }
 
   function sessionChangeFailed(error: unknown, purpose: 'search' | 'new') {
-    if (unavailable(error)) {
+    const discardedId = command.current?.discardedId
+    if (discardedId && (unavailable(error) || (error instanceof ApiError && error.message === 'SESSION_VERSION_CONFLICT'))) {
+      // A departed search may have settled just before this reset. A retry reads the new version.
+      if (unavailable(error)) forgetDiscardedAISession(identity, discardedId, generation)
+      forgetCommand()
+    } else if (unavailable(error)) {
       lostConversation()
       return
     }
@@ -462,6 +487,7 @@ function AISearchPanel({ homeMode, identity, initialRentalMode, inputPolicy, aut
       const owned = (pending || modeChoice === 'keep') && session ? session : await changeSession(
         session && !needsConversation ? session : null, controller.signal, 'search',
         modeChoice === 'long' || modeChoice === 'holiday' ? modeChoice : undefined)
+      if (controller.signal.aborted || generation !== aiConversationGeneration()) return
       setSession(owned)
       setModeChoice('keep')
       // Retry the exact operation after timeout/commit acknowledgement loss.
@@ -469,7 +495,7 @@ function AISearchPanel({ homeMode, identity, initialRentalMode, inputPolicy, aut
       const message = pending ?? { idempotency_key: crypto.randomUUID(), session_id: owned.intent.session_id,
         expected_version: owned.intent.version, text: audio ? '' : text, ...(audio ? { audio_base64: audio } : {}) }
       operationLocator.current ??= { key: message.idempotency_key, expectedVersion: message.expected_version, createdAt: Date.now() }
-      storeAIContinuation(identity, { sessionId: message.session_id, operation: operationLocator.current })
+      storeAIContinuation(identity, { sessionId: message.session_id, operation: operationLocator.current }, generation)
       setPending(message)
       const answer = await sendAIMessage(message, controller.signal, authority)
       setRemaining(answer.operation.remaining)
@@ -494,7 +520,7 @@ function AISearchPanel({ homeMode, identity, initialRentalMode, inputPolicy, aut
           setResult({ ref: answer.operation.receipt.result_ref, hash: answer.cards.intent_hash, committed,
             prices: answer.cards.budget_prices ?? [], center: aiMapCenter(answer.cards), page: aiCardPage(answer.cards) })
           operationLocator.current = null
-          storeAIContinuation(identity, { sessionId: message.session_id, resultRef: committed.result_ref })
+          storeAIContinuation(identity, { sessionId: message.session_id, resultRef: committed.result_ref }, generation)
           setText('')
           setHasTranscript(false)
           setNotice('')

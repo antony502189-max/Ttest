@@ -41,6 +41,13 @@ def _joined_city_codes(aliases, municipalities):
             and len(candidates[alias.replace(" ", "")]) == 1}
 
 
+# Reviewed local spellings only. Keep the full Santa Cruz name available in
+# both geography tables so an explicit city or province retains its scope.
+TENERIFE_CYRILLIC = ("тенерифе", "тенрифе", "тенерфе", "тенериф")
+SANTA_CRUZ_TENERIFE = tuple(
+    separator.join(("санта", "крус", "де", island))
+    for separator in (" ", "-") for island in TENERIFE_CYRILLIC
+)
 CITY_CODES = {}
 for _code in MUNICIPALITIES:
     for _alias in unique_municipality_aliases(_code):
@@ -49,16 +56,17 @@ for _code in MUNICIPALITIES:
         CITY_CODES[_fold(MUNICIPALITIES[_code])] = _code
 CITY_CODES.update({"мадрид": "28079", "барселона": "08019", "валенсия": "46250",
                    "мадриде": "28079", "барселоне": "08019", "валенсии": "46250",
-                   "адехе": "38001", "арона": "38006", "ароне": "38006",
-                   "санта крус де тенерифе": "38038", "санта-крус-де-тенерифе": "38038",
+                   "адехе": "38001", "адэхе": "38001", "арона": "38006", "ароне": "38006", "аронне": "38006",
                    "ла лагуна": "38023", "ла-лагуна": "38023", "ла лагуне": "38023", "ла-лагуне": "38023"})
+CITY_CODES.update(dict.fromkeys(SANTA_CRUZ_TENERIFE, "38038"))
 CITY_CODES.update(_joined_city_codes(CITY_CODES, MUNICIPALITIES))
 CITY_PATTERN = "|".join(re.escape(v) for v in sorted(CITY_CODES, key=len, reverse=True))
 PROVINCES = {v.casefold(): k for k, v in PROVINCE_CODES.items()} | {normalized_municipality(v): k for k, v in PROVINCE_CODES.items()}
 PROVINCES.update({
     "мадрид": "28", "мадриде": "28", "барселона": "08", "барселоне": "08",
-    "валенсия": "46", "валенсии": "46", "санта крус де тенерифе": "38", "санта-крус-де-тенерифе": "38",
+    "валенсия": "46", "валенсии": "46",
 })
+PROVINCES.update(dict.fromkeys(SANTA_CRUZ_TENERIFE, "38"))
 PROVINCE_PATTERN = "|".join(re.escape(v) for v in sorted(PROVINCES, key=len, reverse=True))
 MONTHS = {}
 for _names in ("january february march april may june july august september october november december",
@@ -101,9 +109,12 @@ ACCOMMODATION = {
                   "квартира целиком", "квартиру целиком", "квартира", "квартиру", "квартиры", "квартир",
                   "апартаменты", "апартаментов"),
 }
-# The voice model can emit a Cyrillic Т followed by Latin letters in Tenerife.
-# Accept equivalent characters only in this known island name.
-TENERIFE = r"(?:(?:on|in|en|на|в) )?(?:(?:the island of|la isla de|острове|остров) )?[tт][eе](?:n[eе]rif|н[eе]риф)[eе]"
+# The voice model can mix lookalike letters or drop the e in Tenerife.
+# Accept these forms only at the boundary of this island name.
+TENERIFE = (
+    r"(?:(?:on|in|en|на|в) )?(?:(?:the island of|la isla de|острове|остров) )?"
+    rf"(?:[tт][eе](?:n[eе]?rif|н[eе]?риф)[eе]|{'|'.join(TENERIFE_CYRILLIC)})"
+)
 GENERIC_HOUSING = r"жилье|жилья|housing|accommodation|(?:a )?place to live|(?:una )?vivienda|(?:un )?alojamiento"
 FOLLOWUP_PREFIX = r"теперь|а теперь|now|and now|ahora|y ahora"
 SEARCH_VERB = (

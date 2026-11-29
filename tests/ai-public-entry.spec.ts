@@ -102,6 +102,136 @@ for (const width of [390, 1440]) for (const ready of [true, false]) {
   })
 }
 
+test('leaving the site clears the guest dialogue and replaces its session only on a new search', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 900 })
+  await page.addInitScript(() => {
+    localStorage.setItem('112233:language:v1', 'es')
+    localStorage.setItem('112233:mobile-onboarding:v1', 'done')
+  })
+  const prefix = '/ai-pilot/api/v1/ai-search'
+  const sessions = new Map<string, { version: number; budget?: string }>()
+  const results = new Map<string, ReturnType<typeof intent>>()
+  const requests: string[] = []
+  const searched: { id: string; version: number }[] = []
+  let nextId = 0
+  const fakeId = () => `00000000-0000-4000-8000-${String(++nextId).padStart(12, '0')}`
+  function intent(id: string, current: { version: number; budget?: string }) {
+    return { schema_version: 'ai-search.v1', taxonomy_version: 'rental.v1', session_id: id, version: current.version,
+      criteria: { rental_mode: { strength: 'hard', value: 'long' }, ...(current.budget ? {
+        budget: { strength: 'hard', value: { amount: current.budget, currency: 'EUR', period: 'monthly' } },
+      } : {}) } }
+  }
+  const session = (id: string) => ({ intent: intent(id, sessions.get(id)!), expires_at: '2099-01-01T00:00:00Z' })
+  const pageOfCards = (ref: string) => ({ cards: { items: [], total: 0, nextCursor: null, previousCursor: null }, intent_hash: ref })
+
+  await page.route('**/*', route => {
+    const request = route.request(), url = new URL(request.url()), path = url.pathname
+    if (url.hostname !== '127.0.0.1') return route.abort()
+    if (path === '/ai-pilot/api/v1/private-demo/status') return route.fulfill({ json: {
+      attempts: 30, maximum: 50, approved: false, halted: true, exhausted: false, catalog_ready: true, local_housing_available: true,
+    } })
+    if (!path.startsWith(`${prefix}/`)) {
+      return path.startsWith('/api/') ? route.fulfill({ status: 404, json: {} }) : route.continue()
+    }
+    const [resource, id, action] = path.slice(prefix.length + 1).split('/')
+    let value: unknown
+    if (resource === 'capabilities') value = { text: true, map: true, voice: true, saved_searches: false, session_recovery: true }
+    else if (resource === 'quota') value = { remaining: 3 }
+    else if (resource === 'voice') value = { transcript: 'пример голосового запроса' }
+    else if (resource === 'identity') value = { ready: true }
+    else if (resource === 'sessions' && !id) {
+      expect(request.method()).toBe('POST')
+      expect(request.postDataJSON()).toMatchObject({ rental_mode: 'long' })
+      requests.push('create')
+      if (sessions.size === 3) return route.fulfill({ status: 429, json: { detail: 'SESSION_LIMIT' } })
+      const newId = fakeId()
+      sessions.set(newId, { version: 0 })
+      value = session(newId)
+    } else if (resource === 'sessions' && action === 'reset') {
+      expect(request.method()).toBe('POST')
+      expect(sessions.has(id)).toBe(true)
+      expect(request.postDataJSON()).toMatchObject({ expected_version: sessions.get(id)!.version, rental_mode: 'long' })
+      requests.push(`reset ${id}`)
+      sessions.delete(id)
+      const newId = fakeId()
+      sessions.set(newId, { version: 0 })
+      value = session(newId)
+    } else if (resource === 'sessions' && !action) {
+      expect(request.method()).toBe('GET')
+      requests.push(`session ${id}`)
+      if (!sessions.has(id)) return route.fulfill({ status: 404, json: { detail: 'SESSION_NOT_FOUND' } })
+      value = session(id)
+    } else if (resource === 'query') {
+      const { session_id, expected_version, text } = request.postDataJSON()
+      const current = sessions.get(session_id)
+      expect(current?.version).toBe(expected_version)
+      const budget = /^hasta (\d+) euros$/.exec(text)?.[1]
+      expect(budget).toBeDefined()
+      searched.push({ id: session_id, version: expected_version })
+      requests.push(`query ${session_id}`)
+      const next = { version: expected_version + 1, budget }
+      const ref = fakeId()
+      sessions.set(session_id, next)
+      results.set(ref, intent(session_id, next))
+      value = { operation: { status: 'succeeded', remaining: 2, receipt: { result_ref: ref, count: 0 } }, cards: pageOfCards(ref) }
+    } else if (resource === 'results' && results.has(id)) {
+      requests.push(`result ${id}${action ? ` ${action}` : ''}`)
+      value = action === 'cards' ? pageOfCards(id) : { result_ref: id, count: 0, intent_hash: id, intent: results.get(id) }
+    } else throw Error(`Unexpected AI request: ${path}`)
+    return route.fulfill({ json: value })
+  })
+
+  const entry = page.getByRole('button', { name: 'Buscar con mi voz', exact: true })
+  const dialog = page.getByRole('dialog')
+  const draft = dialog.locator('#ai-search-text')
+  const committed = dialog.getByRole('region', { name: 'Resultados confirmados' })
+  const mode = dialog.locator('#ai-rental-mode')
+  async function search(amount: number) {
+    await draft.fill(`hasta ${amount} euros`)
+    await dialog.getByRole('button', { name: 'Buscar', exact: true }).click()
+    await expect(committed.getByText(`${amount} EUR / mes`, { exact: true }).first()).toBeVisible()
+    await expect(mode).toBeEnabled()
+  }
+
+  await page.goto('/#/')
+  await entry.click()
+  await recordDraft(page)
+  await search(600)
+
+  await page.reload()
+  await entry.click()
+  await expect(committed.getByText('600 EUR / mes', { exact: true }).first()).toBeVisible()
+  await expect(mode).toHaveValue('keep')
+  await recordDraft(page)
+  await search(610)
+  expect(searched).toEqual([{ id: searched[0].id, version: 0 }, { id: searched[0].id, version: 1 }])
+
+  await recordDraft(page)
+  await draft.fill('borrador sin enviar')
+  for (const amount of [620, 630, 640, 650]) {
+    const previous = searched.at(-1)!.id
+    const boundary = requests.length
+    await page.goto('about:blank')
+    await page.goBack()
+    expect(await page.evaluate(() => (performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming).type))
+      .toBe('back_forward')
+    await entry.click()
+    await expect(committed).toHaveCount(0)
+    await expect(draft).toHaveCount(0)
+    await expect(mode).toHaveValue('long')
+    await recordDraft(page)
+    expect(requests.slice(boundary)).toEqual([])
+
+    await search(amount)
+    const current = searched.at(-1)!
+    expect(current.version).toBe(0)
+    expect(current.id).not.toBe(previous)
+    expect(requests.slice(boundary, boundary + 3)).toEqual([`session ${previous}`, `reset ${previous}`, `query ${current.id}`])
+  }
+  expect(sessions.size).toBe(1)
+  expect(requests.filter(request => request === 'create')).toHaveLength(1)
+})
+
 for (const width of [390, 1440]) {
   test(`registered explicit save ${width}px retries without another model call or persisted token`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 })
