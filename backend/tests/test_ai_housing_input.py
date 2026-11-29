@@ -171,6 +171,7 @@ def test_dialogue_preserves_existing_budget_until_it_is_removed(remove_budget):
     ("Искать комнату в Адехе", "room", None, {"province_code": "38", "municipality_code": "38001"}),
     ("Искать жильё в Адехе", None, None, {"province_code": "38", "municipality_code": "38001"}),
     ("Искать жильё на Тенерифе", None, None, {"province_code": "38", "island": "tenerife"}),
+    ("найти квартиру на Тенрифе", "any_of", None, {"province_code": "38", "island": "tenerife"}),
     ("Искать в Адехе", None, None, {"province_code": "38", "municipality_code": "38001"}),
     ("В Адехе, поискать жильё", None, None, {"province_code": "38", "municipality_code": "38001"}),
     ("Поискать жильё в области Мадрид", None, None, {"province_code": "28"}),
@@ -249,6 +250,40 @@ def test_tenerife_transcript_keeps_conditions_despite_mobile_formatting(place):
     assert patch.set.geography.value.island == "tenerife"
     assert patch.set.accommodation.value.alternatives == ("apartment", "room", "shared_room")
     assert patch.set.budget.value.amount == "700"
+
+
+@pytest.mark.parametrize("where, geography", [
+    ("на Tenrife", {"province_code": "38", "island": "tenerife"}),
+    ("на Tенрифе", {"province_code": "38", "island": "tenerife"}),
+    ("на Тенерфе", {"province_code": "38", "island": "tenerife"}),
+    ("на Тенериф", {"province_code": "38", "island": "tenerife"}),
+    ("в Санта Крус де Тенрифе", {"province_code": "38", "municipality_code": "38038"}),
+    ("в Санта-Крус-де-Тенрифе", {"province_code": "38", "municipality_code": "38038"}),
+    ("в провинции Санта-Крус-де-Тенрифе", {"province_code": "38"}),
+    ("в Адэхе", {"province_code": "38", "municipality_code": "38001"}),
+    ("в Аронне", {"province_code": "38", "municipality_code": "38006"}),
+])
+def test_reviewed_place_variants_preserve_exact_scope_and_other_conditions(where, geography):
+    current = state({"rental_mode": {"strength": "hard", "value": "holiday"}})
+    patch = housing_patch(f"найти квартиру {where} до 70 евро за ночь, с мебелью", current, VOCAB)
+    criteria = apply_patch(current, patch).criteria
+    assert criteria.geography.value.model_dump(exclude_none=True) == geography
+    assert criteria.rental_mode == current.criteria.rental_mode
+    assert criteria.accommodation.value.alternatives == ("apartment", "room", "shared_room")
+    assert criteria.budget.value.amount == "70" and criteria.budget.value.period == "nightly"
+    assert criteria.furnished.value is True
+
+
+@pytest.mark.parametrize("phrase, reason", [
+    ("найти квартиру на Тенрифке", "location"),
+    ("найти квартиру в Санта Крус де Тенрифке", "location"),
+    ("найти квартиру на Тенрифе, в Мадриде", "conflict"),
+    ("найти квартиру на Тенрифе или в Мадриде", "alternatives"),
+])
+def test_tenerife_spelling_variant_does_not_drop_other_location_words(phrase, reason):
+    with pytest.raises(IntentClarificationRequired) as caught:
+        housing_patch(phrase, state(), VOCAB)
+    assert caught.value.clarification.reason == reason
 
 
 @pytest.mark.parametrize("text,name", [("not furnished", "furnished"), ("not bills included", "bills_included"),
