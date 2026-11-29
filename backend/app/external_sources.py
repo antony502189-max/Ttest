@@ -1142,11 +1142,11 @@ class ExternalListingSource(ABC):
                 (self._canonical_pagination_url(page) if page != root else page, root)
                 for page, root in checkpoint["visited"]
             }
-            pending = dict.fromkeys(
+            checkpoint_queue = dict.fromkeys(
                 (self._canonical_pagination_url(page) if page != root else page, root)
                 for page, root in checkpoint["pending"]
             )
-            queue = [entry for entry in pending if entry not in visited]
+            queue = [entry for entry in checkpoint_queue if entry not in visited]
         visited_this_run = 0
         failed_pages: list[str] = []
         retry_pages: list[tuple[str, str]] = []

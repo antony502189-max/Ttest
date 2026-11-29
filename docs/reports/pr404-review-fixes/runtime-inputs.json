@@ -166,7 +166,7 @@
     "backend/app/data/spain-province-geometries.json": "03346b49244131b00b84b9adb9426b68fbb68d86",
     "backend/app/db/base.py": "fa2b68a5d245bbdde7fbea6b86c9650a584167d6",
     "backend/app/db/session.py": "50d987df67ec4806fdb59b0bf235a0b08f3169cd",
-    "backend/app/external_sources.py": "b8effffd67d012b5c99ef7f48feab90925394e18",
+    "backend/app/external_sources.py": "1cecc2e301bf26a0e4162a0896a1bef68093084b",
     "backend/app/habitaclia_source.py": "43e08f5598bc5c2ede4a2f7299e4f821005d5c60",
     "backend/app/main.py": "964434450b031914bed4b8bdca01bb0f02ce1bb4",
     "backend/app/models/__init__.py": "bcad95b294e4b71e0ac037367ab583c97213e1fe",
