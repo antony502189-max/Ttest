@@ -72,6 +72,8 @@ async def test_stale_catalog_and_no_change_keep_existing_fail_closed_contract():
     ("Хочу снять квартиру на Тенерифе не дороже семисот евро в месяц", "any_of", "700", "monthly", False),
     ("Подберите мне комнату на острове Тенерифе до 500 евро в месяц, с мебелью", "room", "500", "monthly", False),
     ("Ищу комнату в Адехе до 550 евро в месяц, с мебелью", "room", "550", "monthly", False),
+    ("найти комнату до 700 евро в месяц адехе.", "room", "700", "monthly", False),
+    ("найти комнату до 700 евро адехе.", "room", "700", "monthly", False),
     ("Нужна студия на Тенерифе, максимум 60 евро за ночь", "studio", "60", "nightly", False),
     ("Ищу квартиру с одной спальней на Тенерифе до 900 евро в месяц", "one_bedroom", "900", "monthly", False),
     ("Снять квартиру до 800 евро в месяц на Тенерифе, где можно с животными", "any_of", "800", "monthly", True),
@@ -93,6 +95,8 @@ async def test_conversational_housing_transcripts(phrase, kind, amount, period, 
     assert result["budget"]["value"] == {"amount": amount, "period": period, "currency": "EUR"}
     if "tenerife" in phrase.casefold() or "тенерифе" in phrase.casefold():
         assert result["geography"]["value"] == {"island": "tenerife", "province_code": "38"}
+    elif "адехе" in phrase.casefold():
+        assert result["geography"]["value"] == {"municipality_code": "38001", "province_code": "38"}
     if pets:
         assert result["pets"]["value"] == {"kind": "general_permission"}
     else:

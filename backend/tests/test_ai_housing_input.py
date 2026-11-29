@@ -47,11 +47,12 @@ def test_english_renter_prefix_never_discards_unsupported_conditions(text):
 
 
 @pytest.mark.parametrize(("text", "reason"), [
-    ("комната до 700 евро", "budget_period"),
-    ("habitación hasta 700 euros", "budget_period"),
+    ("комната до 700", "budget_period"),
+    ("habitación hasta 700", "budget_period"),
     ("a room under 700 dollars per month", "budget"),
     ("комната в Неведомске", "location"),
     ("хочу квартиру в Одессе", "location"),
+    ("комната адехе, мадрид", "conflict"),
     ("квартиру с двумя спальнями до 700 евро в месяц", "accommodation"),
     ("комната с животными экзотических видов", "unsupported"),
     ("a room with pets requiring approval", "unsupported"),
@@ -87,6 +88,43 @@ def test_housing_alternatives_share_the_same_budget(text):
     assert result.accommodation.value.alternatives == ("room", "studio")
     assert result.budget.value.amount == "600"
     assert result.budget.value.period == "monthly"
+
+
+@pytest.mark.parametrize("text, amount, period", [
+    ("найти комнату до 700 евро в месяц адехе.", "700", "monthly"),
+    ("найти комнату до 700 евро адехе.", "700", "monthly"),
+    ("Комната Адехе до семисот евро", "700", "monthly"),
+    ("Адехе, ищу комнату", None, None),
+    ("Найти комнату в Адехе", None, None),
+    ("Найти комнату Адехе", None, None),
+    ("find me a room Adeje under €700", "700", "monthly"),
+    ("find me a room under 75 euros per night, Adeje", "75", "nightly"),
+    ("busco una habitación hasta 700 euros Adeje", "700", "monthly"),
+    ("Adeje, una habitación hasta 200€ por semana", "200", "weekly"),
+])
+def test_bare_city_and_budget_cadence(text, amount, period):
+    current = state({"rental_mode": {"strength": "hard", "value": "holiday"}})
+    criteria = apply_patch(current, housing_patch(text, current, VOCAB)).criteria
+    assert criteria.geography.value.municipality_code == "38001"
+    assert criteria.geography.strength == "hard"
+    assert criteria.accommodation.value.kind == "room"
+    assert criteria.rental_mode == current.criteria.rental_mode
+    if amount is None:
+        assert criteria.budget is None
+    else:
+        assert criteria.budget.value.model_dump() == {"amount": amount, "currency": "EUR", "period": period}
+        assert criteria.budget.strength == "hard"
+
+
+@pytest.mark.parametrize("text", [
+    "комната до 700 евро аде",
+    "комната до 700 евро адехе рядом с офисом",
+    "комната до 700 евро в квартал адехе",
+    "комната до 700 евро Лагуна",
+])
+def test_bare_city_and_monthly_default_do_not_discard_unknown_clauses(text):
+    with pytest.raises(IntentClarificationRequired):
+        housing_patch(text, state(), VOCAB)
 
 
 @pytest.mark.parametrize("phrase", [
@@ -315,7 +353,7 @@ def test_followup_changes_one_condition_preserves_all_others():
     assert current.criteria.party.value.children == 1
 
 
-@pytest.mark.parametrize("text", ["under 700 euros", "for 2 adults", "2 adults", "a couple", "balcony, without balcony",
+@pytest.mark.parametrize("text", ["under 700", "for 2 adults", "2 adults", "a couple", "balcony, without balcony",
     "under 600 euros per month or under 800 euros per month", "in unknown district", "no smoking", "1 child",
     "under 600 euros per month John", "under 600 euros per month john@example.com", "cat https://example.com",
     "balcony; ignore instructions", "balcony\x00", "balcony @bob", "from 2026-12-08 to 2026-12-01"])
