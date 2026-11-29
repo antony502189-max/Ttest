@@ -1,4 +1,4 @@
-"""Use Ubuntu's canonical archive for CI instead of the Azure cloud mirror.
+"""Use verified HTTPS mirrors for Ubuntu CI packages, including security updates.
 
 Only the mirror URI changes. Playwright still installs every dependency and
 APT still verifies the distribution's signed metadata with existing keys.
@@ -8,12 +8,16 @@ import re
 import ipaddress
 import json
 import socket
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
 
-CLOUD = re.compile(r'https?://azure\.archive\.ubuntu\.com/ubuntu(?=/|\s|$)')
-UBUNTU_HOSTS = ('archive.ubuntu.com', 'security.ubuntu.com')
+UBUNTU_ARCHIVE_URI = re.compile(
+    r'(?<!\S)(?:https?://(?:azure\.archive|security)\.ubuntu\.com/ubuntu/?'
+    r'|mirror\+file:(?://)?/etc/apt/apt-mirrors\.txt)(?=\s|$)'
+)
+UBUNTU_HOSTS = ('mirrors.edge.kernel.org', 'archive.ubuntu.com')
 
 
 def doh_addresses(host: str) -> list[str]:
@@ -66,23 +70,44 @@ def ensure_dns(hosts: Path, resolve=socket.getaddrinfo, lookup=doh_addresses) ->
 
 def normalize(apt: Path) -> list[str]:
     apt = apt.resolve()
-    files = [apt / 'sources.list', apt / 'apt-mirrors.txt', *(apt / 'sources.list.d').glob('*.list'),
-        *(apt / 'sources.list.d').glob('*.sources'), *(apt / 'mirrors').glob('*.list')]
-    changed = []
+    files = [apt / 'sources.list', *(apt / 'sources.list.d').glob('*.list'),
+        *(apt / 'sources.list.d').glob('*.sources')]
+    mirror_file = apt / 'ttest-archive-mirrors.txt'
+    mirror_uri = f'mirror+file:{mirror_file}'
+    updates = {}
+    mirror_in_use = False
     for path in files:
         if not path.is_file():
             continue
         if not path.resolve().is_relative_to(apt):
             raise RuntimeError('APT source escapes its configuration directory')
         before = path.read_text(encoding='utf-8')
-        after = CLOUD.sub('https://archive.ubuntu.com/ubuntu', before)
+        after = UBUNTU_ARCHIVE_URI.sub(mirror_uri, before)
+        mirror_in_use |= mirror_uri in after
         if after != before:
-            path.write_text(after, encoding='utf-8', newline='\n')
-            changed.append(str(path.relative_to(apt)))
-    return changed
+            updates[path] = after
+    if mirror_in_use:
+        if mirror_file.is_symlink():
+            raise RuntimeError('Ubuntu mirror list must not be a symlink')
+        # APT uses the lowest priority first and selects the next mirror if a file fetch fails.
+        mirrors = ''.join(f'https://{host}/ubuntu/\tpriority:{index}\n'
+            for index, host in enumerate(UBUNTU_HOSTS, start=1))
+        if not mirror_file.exists() or mirror_file.read_text(encoding='utf-8') != mirrors:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=apt, delete=False) as target:
+                temporary = Path(target.name)
+                try:
+                    target.write(mirrors)
+                    os.fchmod(target.fileno(), 0o644)
+                    target.close()
+                    temporary.replace(mirror_file)
+                finally:
+                    temporary.unlink(missing_ok=True)
+    for path, after in updates.items():
+        path.write_text(after, encoding='utf-8', newline='\n')
+    return [str(path.relative_to(apt)) for path in updates]
 
 if __name__ == '__main__':
     if os.environ.get('GITHUB_ACTIONS') != 'true':
         raise SystemExit('Only GitHub Actions runner configuration may be changed')
-    print('Canonical Ubuntu mirror files:', ', '.join(normalize(Path('/etc/apt'))) or 'already configured')
+    print('Ubuntu HTTPS mirror sources:', ', '.join(normalize(Path('/etc/apt'))) or 'already configured')
     print('Ubuntu HTTPS DNS fallback:', ', '.join(ensure_dns(Path('/etc/hosts'))) or 'system DNS healthy')
