@@ -164,6 +164,73 @@ def test_dialogue_preserves_existing_budget_until_it_is_removed(remove_budget):
     assert relaxed.criteria.geography == refined.criteria.geography
 
 
+@pytest.mark.parametrize("phrase, accommodation, budget, geography", [
+    ("искать квартиру до 700 евро в месяц в адехе", "any_of", "700", {"province_code": "38", "municipality_code": "38001"}),
+    ("Искать квартиру в Адехе до 700 евро", "any_of", "700", {"province_code": "38", "municipality_code": "38001"}),
+    ("Поищи квартиру в районе Адехе", "any_of", None, {"province_code": "38", "municipality_code": "38001"}),
+    ("Искать комнату в Адехе", "room", None, {"province_code": "38", "municipality_code": "38001"}),
+    ("Искать жильё в Адехе", None, None, {"province_code": "38", "municipality_code": "38001"}),
+    ("Искать жильё на Тенерифе", None, None, {"province_code": "38", "island": "tenerife"}),
+    ("Искать в Адехе", None, None, {"province_code": "38", "municipality_code": "38001"}),
+    ("В Адехе, поискать жильё", None, None, {"province_code": "38", "municipality_code": "38001"}),
+    ("Поискать жильё в области Мадрид", None, None, {"province_code": "28"}),
+    ("Искать комнату в регионе Санта-Крус-де-Тенерифе", "room", None, {"province_code": "38"}),
+    ("Buscar vivienda en la provincia de Madrid", None, None, {"province_code": "28"}),
+    ("Search for a place to live in the province of Madrid", None, None, {"province_code": "28"}),
+])
+def test_standalone_search_replaces_restored_filters(phrase, accommodation, budget, geography):
+    initial = state({"rental_mode": {"strength": "hard", "value": "long"}})
+    old_search = "a room in Madrid under 450 euros per month, furnished, bills included, terrace"
+    old = apply_patch(initial, housing_patch(old_search, initial, VOCAB))
+    criteria = apply_patch(old, housing_patch(phrase, old, VOCAB)).criteria
+    assert criteria.geography.value.model_dump(exclude_none=True) == geography
+    assert criteria.rental_mode == old.criteria.rental_mode
+    assert criteria.furnished is None and criteria.bills_included is None and criteria.terrace is None
+    assert (criteria.accommodation.value.kind if criteria.accommodation else None) == accommodation
+    if accommodation == "any_of":
+        assert criteria.accommodation.value.alternatives == ("apartment", "room", "shared_room")
+    if budget:
+        assert criteria.budget.value.model_dump() == {"amount": budget, "currency": "EUR", "period": "monthly"}
+    else:
+        assert criteria.budget is None
+
+
+def test_full_followup_preserves_omitted_conditions_and_allows_generic_housing():
+    initial = state({"rental_mode": {"strength": "hard", "value": "long"}})
+    old = apply_patch(initial, housing_patch("room in Madrid under 450 euros, furnished, bills included", initial, VOCAB))
+    refined = apply_patch(old, housing_patch("Теперь, искать квартиру в Адехе", old, VOCAB))
+    assert refined.criteria.accommodation.value.kind == "any_of"
+    assert refined.criteria.geography.value.municipality_code == "38001"
+    assert refined.criteria.budget == old.criteria.budget
+    assert refined.criteria.furnished == old.criteria.furnished
+    assert refined.criteria.bills_included == old.criteria.bills_included
+    broader = apply_patch(refined, housing_patch("А теперь жильё в Мадриде", refined, VOCAB))
+    assert broader.criteria.accommodation is None
+    assert broader.criteria.budget == old.criteria.budget
+    assert broader.criteria.furnished == old.criteria.furnished
+
+
+def test_standalone_search_does_not_merge_previous_party_pets_or_amenities():
+    initial = state()
+    old_query = "room in Madrid, 2 adults, 1 child, cat, wifi"
+    old = apply_patch(initial, housing_patch(old_query, initial, VOCAB))
+    new_query = "room in Adeje for 1 person, dog, parking"
+    criteria = apply_patch(old, housing_patch(new_query, old, VOCAB)).criteria
+    assert criteria.party.value.model_dump() == {"persons": 1}
+    assert tuple(pet.species for pet in criteria.pets.value) == ("dog",)
+    assert criteria.amenities.value == ("parking",)
+    general = apply_patch(old, housing_patch("room in Adeje with pets", old, VOCAB)).criteria
+    assert general.pets.value.model_dump() == {"kind": "general_permission"}
+
+
+def test_unknown_region_does_not_replace_restored_search():
+    current = state({"furnished": {"strength": "hard", "value": True}})
+    with pytest.raises(IntentClarificationRequired) as caught:
+        housing_patch("Искать жильё в регионе Андалусия", current, VOCAB)
+    assert caught.value.clarification.reason == "location"
+    assert current.criteria.furnished.value is True
+
+
 def test_dates_conflict_has_actionable_reason_after_followup():
     current = state()
     current = apply_patch(current, housing_patch("studio in Madrid, from 2026-12-02 to 2026-12-06", current, VOCAB))

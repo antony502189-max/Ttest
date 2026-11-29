@@ -55,6 +55,10 @@ CITY_CODES.update({"мадрид": "28079", "барселона": "08019", "ва
 CITY_CODES.update(_joined_city_codes(CITY_CODES, MUNICIPALITIES))
 CITY_PATTERN = "|".join(re.escape(v) for v in sorted(CITY_CODES, key=len, reverse=True))
 PROVINCES = {v.casefold(): k for k, v in PROVINCE_CODES.items()} | {normalized_municipality(v): k for k, v in PROVINCE_CODES.items()}
+PROVINCES.update({
+    "мадрид": "28", "мадриде": "28", "барселона": "08", "барселоне": "08",
+    "валенсия": "46", "валенсии": "46", "санта крус де тенерифе": "38", "санта-крус-де-тенерифе": "38",
+})
 PROVINCE_PATTERN = "|".join(re.escape(v) for v in sorted(PROVINCES, key=len, reverse=True))
 MONTHS = {}
 for _names in ("january february march april may june july august september october november december",
@@ -99,7 +103,14 @@ ACCOMMODATION = {
 }
 # The voice model can emit a Cyrillic Т followed by Latin letters in Tenerife.
 # Accept equivalent characters only in this known island name.
-TENERIFE = r"(?:(?:on|in|en|на) )?(?:(?:the island of|la isla de|острове|остров) )?[tт][eе](?:n[eе]rif|н[eе]риф)[eе]"
+TENERIFE = r"(?:(?:on|in|en|на|в) )?(?:(?:the island of|la isla de|острове|остров) )?[tт][eе](?:n[eе]rif|н[eе]риф)[eе]"
+GENERIC_HOUSING = r"жилье|жилья|housing|accommodation|(?:a )?place to live|(?:una )?vivienda|(?:un )?alojamiento"
+FOLLOWUP_PREFIX = r"теперь|а теперь|now|and now|ahora|y ahora"
+SEARCH_VERB = (
+    r"find(?: me)?|show(?: me)?|search for|(?:i am |i'm )?looking for|busco|buscar|estoy buscando|"
+    r"(?:я )?ищу|ищем|искать|поищи(?:те)?(?: мне)?|поискать|найди(?:те)?(?: мне)?|найти|"
+    r"подбери(?:те)?(?: мне)?|покажи(?:те)?(?: мне)?"
+)
 TRANSCRIPT_FORMATTING = str.maketrans("", "", "\u200b\u2060\ufeff")
 GENERAL_PETS = (
     r"(?:(?:a|an) )?pet[- ]friendly|(?:where )?(?:pets are allowed|allows? pets|accepts? pets)|with pets"
@@ -155,7 +166,8 @@ def _unrecognized_reason(clause: str) -> ClarificationReason:
         return "pets"
     if re.match(r"(?:(?:from|del|с) )?\d{4}-|(?:from|del|с) \d|(?:dates?|fechas|даты)\b", clause):
         return "dates"
-    if re.match(r"(?:in|on|en|в|на|рядом с|у моря|near|cerca de|province|provincia|провинци[яи]|zone|district|район[е]?|zona|юг|север)\b", clause):
+    if re.match(r"(?:in|on|en|в|на|рядом с|у моря|near|cerca de|province|provincia|провинци[яи]|"
+                r"област[ьи]|регион[е]?|regi[oó]n|zone|district|район[е]?|zona|юг|север)\b", clause):
         return "location"
     if re.match(r"(?:(?:with|con|с) )?(?:(?:a|una) )?(?:swimming pool|pool|piscina|бассейн\w*|джакузи)\b", clause):
         return "amenities"
@@ -167,7 +179,7 @@ def _unrecognized_reason(clause: str) -> ClarificationReason:
 
 
 def housing_patch(text, current, vocabulary):
-    """Parse all clauses atomically; unrelated committed criteria survive patching."""
+    """Parse all clauses atomically; standalone requests replace the old search."""
     if (type(text) is not str or not 1 <= len(text) <= 2000
             or any(ord(c) < 32 and c not in "\t\r\n" for c in text)):
         raise ProviderFailure("INTENT_UNSUPPORTED")
@@ -178,23 +190,40 @@ def housing_patch(text, current, vocabulary):
     remaining = NUMBER_PATTERN.sub(lambda m: str(NUMBERS[m[0]]), remaining)
     # Recognize only complete search/politeness prefixes. Remaining words still
     # have to be consumed as typed conditions; no arbitrary prose is discarded.
-    prefix = (r"(?:please |пожалуйста |por favor )?(?:find(?: me)?|show(?: me)?|i need(?: to rent)?|i want(?: to rent)?|can i rent|"
-              r"i would like to rent|i'd like to rent|"
-              r"i am looking for|i'm looking for|looking for|busco|estoy buscando|necesito|alquilar|quiero alquilar|quiero encontrar|quiero|me gustaría alquilar|"
-              r"(?:я )?ищу|найди(?:те)?(?: мне)?|найти|снять|(?:мне )?(?:нужна|нужен|нужно|нужны)|подбери(?:те)?(?: мне)?|"
-              r"(?:я )?хочу|(?:я )?бы хотел(?:а)? (?:снять|найти)|(?:как|можно) (?:снять|найти)|"
-              r"покажи(?:те)?(?: мне)?|теперь|now|ahora)")
-    search_prefix = re.compile(r"^(?:" + prefix + r"\s+)+")
-    remaining = search_prefix.sub("", remaining)
+    prefix = (
+        rf"(?:please |пожалуйста |por favor )?(?:(?P<search>{SEARCH_VERB})|(?P<followup>{FOLLOWUP_PREFIX})|"
+        r"i need(?: to rent)?|i want(?: to rent)?|can i rent|i would like to rent|i'd like to rent|"
+        r"necesito|alquilar|quiero alquilar|quiero encontrar|quiero|me gustaría alquilar|"
+        r"снять|(?:мне )?(?:нужна|нужен|нужно|нужны)|"
+        r"(?:я )?хочу|(?:я )?бы хотел(?:а)? (?:снять|найти)|(?:как|можно) (?:снять|найти))"
+    )
+    search_prefix = re.compile(r"^(?:" + prefix + r"(?:\s*[,;]\s*|\s+))+")
+    is_followup = False
+    has_search_verb = False
+
+    def strip_search_prefix(value):
+        nonlocal is_followup, has_search_verb
+        matched = search_prefix.match(value)
+        if not matched:
+            return value
+        is_followup |= matched["followup"] is not None
+        has_search_verb |= matched["search"] is not None
+        return value[matched.end():]
+
+    remaining = strip_search_prefix(remaining)
     changes, removed, amenity_values = {}, set(), []
     strength = "hard"
+    explicit_place = False
+    generic_housing = False
     party_counts = {}
     relationship = None
     party_strength = None
     amenity_strength = None
     named_pets = {}
+    general_pets_strength = None
 
     def put(name, value):
+        nonlocal explicit_place
         criterion = {"strength": strength, "value": value}
         if name in removed or (name in changes and changes[name] != criterion):
             clarification("conflict")
@@ -204,6 +233,7 @@ def housing_patch(text, current, vocabulary):
             except ValidationError:
                 clarification("dates")
         changes[name] = criterion
+        explicit_place |= name == "geography"
 
     def take(pattern):
         return re.match("(?:" + pattern + r")(?=$|[\s,;.!])", remaining)
@@ -282,6 +312,10 @@ def housing_patch(text, current, vocabulary):
                 strength = "hard"
                 continue
         if not matched:
+            matched = take(GENERIC_HOUSING)
+            if matched:
+                generic_housing = True
+        if not matched:
             # Explicit cadence takes precedence over the monthly default.
             for period, words in PERIODS.items():
                 matched = take(BUDGET_PREFIX + " " + BUDGET_AMOUNT + r"\s*" + _alternatives(words))
@@ -294,11 +328,17 @@ def housing_patch(text, current, vocabulary):
                 amount = matched[1] or matched[2]
                 put("budget", {"amount": amount.replace(",", "."), "currency": "EUR", "period": "monthly"})
         if not matched:
-            matched = take(r"(?:(?:in|en|в) )?(?:province|provincia de|провинция|провинции) (" + PROVINCE_PATTERN + r")")
+            matched = take(
+                r"(?:(?:in|en|в) )?(?:(?:the|la|el) )?(?:province(?: of)?|provincia(?: de)?|провинци[яи]|"
+                r"област[ьи]|регион[е]?|region(?: of)?|regi[oó]n(?: de)?) (" + PROVINCE_PATTERN + r")"
+            )
             if matched:
                 put("geography", {"province_code": PROVINCES[matched[1]]})
         if not matched:
-            matched = take(r"(?:in|en|в) (?:(?:городе|город) )?(" + CITY_PATTERN + r")")
+            matched = take(
+                r"(?:(?:in|en|в) (?:(?:городе?|районе|municipio de|municipality of) )?|(?:район|город) )("
+                + CITY_PATTERN + r")"
+            )
             if matched:
                 code = CITY_CODES[matched[1]]
                 put("geography", {"province_code": code[:2], "municipality_code": code})
@@ -404,6 +444,7 @@ def housing_patch(text, current, vocabulary):
         if not matched:
             matched = take(GENERAL_PETS)
             if matched:
+                general_pets_strength = strength
                 existing = current.criteria.pets
                 if "pets" in removed:
                     clarification("conflict")
@@ -446,17 +487,17 @@ def housing_patch(text, current, vocabulary):
             if matched:
                 code = CITY_CODES[matched[1]]
                 put("geography", {"province_code": code[:2], "municipality_code": code})
-                if iterations == 1:
-                    # "Adeje, find me a room" is also a complete request.
-                    remaining = search_prefix.sub("", clause_separator.sub("", remaining[matched.end():]))
-                    strength = "hard"
-                    continue
         if not matched:
             clarification(_unrecognized_reason(remaining))
         remaining = remaining[matched.end():]
+        if iterations == 1 and explicit_place:
+            # "Adeje, find me a room" is also a complete request.
+            remaining = strip_search_prefix(clause_separator.sub("", remaining))
         strength = "hard"
+    standalone = explicit_place and (has_search_verb or generic_housing or "accommodation" in changes) and not is_followup
     if party_counts or relationship:
-        previous = current.criteria.party.value.model_dump() if current.criteria.party else {}
+        previous_party = None if standalone else current.criteria.party
+        previous = previous_party.value.model_dump() if previous_party else {}
         ages = {k: v for k, v in party_counts.items() if k != "persons"}
         total = party_counts.get("persons")
         if total is not None and not ages:
@@ -484,8 +525,17 @@ def housing_patch(text, current, vocabulary):
         put("party", party)
     if amenity_values:
         strength = amenity_strength or "hard"
-        previous = current.criteria.amenities.value if current.criteria.amenities else ()
+        previous = current.criteria.amenities.value if not standalone and current.criteria.amenities else ()
         put("amenities", sorted(set(amenity_values) | set(previous)))
+    if standalone:
+        if named_pets:
+            changes["pets"]["value"] = list(named_pets.values())
+        elif general_pets_strength:
+            strength = general_pets_strength
+            put("pets", {"kind": "general_permission"})
+        removed.update(current.criteria.model_fields_set - changes.keys() - {"rental_mode"})
+    if generic_housing and "accommodation" not in changes and current.criteria.accommodation:
+        removed.add("accommodation")
     try:
         patch = IntentPatch.model_validate_json(json.dumps({"schema_version": "ai-search.v1",
             "session_id": str(current.session_id), "expected_version": current.version,

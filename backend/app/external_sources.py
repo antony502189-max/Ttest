@@ -1108,6 +1108,9 @@ class ExternalListingSource(ABC):
             )
         )
 
+    def _canonical_pagination_url(self, url: str) -> str:
+        return url
+
     def visible_result_count(self, document: str) -> int | None:
         match = re.search(r"\b([1-9]\d*)\s+(?:anuncios|resultados|viviendas|habitaciones|properties)\b", clean(document), re.IGNORECASE)
         return int(match.group(1)) if match else None
@@ -1135,8 +1138,15 @@ class ExternalListingSource(ABC):
                             or parsed.username or parsed.password or parsed.port not in {None, 443}
                             or (page != root and not self.is_pagination_url(page))):
                         raise ValueError("Discovery checkpoint escaped its published provider routes")
-            queue = [(entry[0], entry[1]) for entry in checkpoint["pending"]]
-            visited = {(entry[0], entry[1]) for entry in checkpoint["visited"]}
+            visited = {
+                (self._canonical_pagination_url(page) if page != root else page, root)
+                for page, root in checkpoint["visited"]
+            }
+            pending = dict.fromkeys(
+                (self._canonical_pagination_url(page) if page != root else page, root)
+                for page, root in checkpoint["pending"]
+            )
+            queue = [entry for entry in pending if entry not in visited]
         visited_this_run = 0
         failed_pages: list[str] = []
         retry_pages: list[tuple[str, str]] = []
@@ -1209,12 +1219,15 @@ class ExternalListingSource(ABC):
             seen.update(page_urls)
             for href in static_links:
                 url = urljoin(page, html.unescape(href).split("#", 1)[0])
-                if (not self.is_listing_url(url) and self.is_pagination_url(url)
-                        and (url, root) not in visited and (url, root) not in queue):
-                    if len(queue) < (10_000 if self.resumable_discovery else self.max_discovery_pages):
-                        queue.append((url, root))
-                    else:
-                        state["budget_limited"] = True
+                if self.is_listing_url(url) or not self.is_pagination_url(url):
+                    continue
+                entry = (self._canonical_pagination_url(url), root)
+                if entry in visited or entry in queue:
+                    continue
+                if len(queue) < (10_000 if self.resumable_discovery else self.max_discovery_pages):
+                    queue.append(entry)
+                else:
+                    state["budget_limited"] = True
             if not state["urls"] and not has_listing_link and re.search(
                 r"\b[1-9]\d*\s+(?:anuncios|resultados|viviendas|habitaciones)\b", document, re.IGNORECASE
             ):
@@ -1883,12 +1896,57 @@ class PisoCompartidoSource(ExternalListingSource):
         path = urlparse(url).path
         return any(path.startswith(urlparse(root).path.rstrip('/') + '/') for root in self.discovery_urls) and super().is_pagination_url(url)
 
+    def _canonical_pagination_url(self, url: str) -> str:
+        # Pager links omit the slash while sorting links include it on the same page.
+        parsed = urlparse(url)
+        parent, _, page = parsed.path.rpartition("/")
+        if page.isascii() and page.isdecimal() and any(
+            parent == urlparse(root).path.rstrip("/") for root in self.discovery_urls
+        ):
+            return parsed._replace(path=parsed.path + "/").geturl()
+        return url
+
+    def _published_offer_price_text(self, document: str, url: str, items: list[dict[str, Any]]) -> str | None:
+        listing_path = urlparse(url).path.rstrip("/")
+        amounts = set()
+        for item in items:
+            offer = public_mapping(item.get("offers"))
+            offer_url = clean(offer.get("url"))
+            amount_text = str(offer.get("price"))
+            if (item.get("@type") != "Product" or not offer_url or clean(offer.get("priceCurrency")) != "EUR"
+                    or not re.fullmatch(r"[0-9]{1,9}(?:[.,][0-9]{1,2})?", amount_text)):
+                continue
+            try:
+                target = urljoin(url, offer_url)
+                if not self.is_listing_url(target) or urlparse(target).path.rstrip("/") != listing_path:
+                    continue
+            except ValueError:
+                continue
+            amount = exact_euro_amount(f"{amount_text} €")
+            if amount is not None and amount > 0:
+                amounts.add(amount)
+        if len(amounts) != 1:
+            return None
+
+        # The offer supplies the amount. The displayed rent supplies the period and any starting-price marker.
+        shown_prices = {}
+        for match in re.finditer(
+            r"""<span\b[^>]*\sclass\s*=\s*(["'])(?:[^"']*\s)?precio(?:\s[^"']*)?\1[^>]*>(.*?)</span\s*>""",
+            document, re.IGNORECASE | re.DOTALL,
+        ):
+            shown = clean(match.group(2))
+            _, _, period, is_from = parse_price(shown)
+            if period is not None and exact_euro_amount(shown) in amounts:
+                shown_prices[(period, is_from)] = shown
+        return next(iter(shown_prices.values())) if len(shown_prices) == 1 else None
+
     def parse_listing(self, document: str, url: str) -> dict[str, Any]:
         """Extract PisoCompartido's server-rendered detail fields independently."""
         data = super().parse_listing(document, url)
         heading = re.search(r'<h1[^>]*>(.*?)</h1>', document, re.IGNORECASE | re.DOTALL)
         description = re.search(r'<(?:div|section)[^>]*(?:descripcion|description)[^>]*>(.*?)</(?:div|section)>', document, re.IGNORECASE | re.DOTALL)
         price = re.search(r'(?:precio|alquiler)[^0-9€]{0,40}([\d.]+(?:,\d+)?\s*€(?:\s*(?:/|al|por)\s*\w+)?)', document, re.IGNORECASE)
+        published_price = self._published_offer_price_text(document, url, data["raw"]["jsonLd"])
         # The generic parser already reads the advert's structured gallery
         # (JSON-LD / embedded public state). Prefer it and never append page
         # chrome to a real advert gallery. Some legacy/public variants expose
@@ -1911,7 +1969,7 @@ class PisoCompartidoSource(ExternalListingSource):
         data.update({
             "title": clean(heading.group(1)) if heading else data["title"],
             "description": clean(description.group(1)) if description else data["description"],
-            "price_text": clean(price.group(1)) if price else data["price_text"],
+            "price_text": published_price or (clean(price.group(1)) if price else data["price_text"]),
             "images": gallery_images,
             "advertiser_name": clean(advertiser.group(1)) if advertiser else data.get("advertiser_name"),
             "available_from": availability.group(1) if availability else data.get("available_from"),

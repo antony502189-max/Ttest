@@ -756,6 +756,73 @@ def test_pisocompartido_discovery_ignores_locale_switcher_detail_links_as_pagina
     asyncio.run(verify())
 
 
+@pytest.mark.parametrize("third_page_fails", [False, True])
+def test_pisocompartido_discovery_reuses_trailing_slash_page_identity(monkeypatch, third_page_fails):
+    async def verify():
+        source = PisoCompartidoSource()
+        (root,) = source.discovery_urls
+        second_page = root + "2/"
+        third_page = root + "3/"
+        advertised = 3 if third_page_fails else 2
+        page_two_link = f'<a href="{root}2">Siguiente</a>'
+        sort_link = f'<a href="{second_page}" class="linkOrdenar">Ordenar</a>'
+        if third_page_fails:
+            sort_link += f'<a href="{root}3">Siguiente</a>'
+        visited = []
+
+        async def request(url):
+            visited.append(url)
+            if url == root:
+                return f'{advertised} resultados<a href="/habitacion/1008162/">room</a>{page_two_link}'
+            if url.rstrip("/") == second_page.rstrip("/"):
+                return f'{advertised} resultados<a href="/habitacion/1008163/">room</a>{sort_link}'
+            assert url.rstrip("/") == third_page.rstrip("/")
+            return None
+
+        monkeypatch.setattr(source, "request", request)
+        try:
+            result = await source.discover_listing_urls()
+            assert visited == [root, second_page, *([third_page] if third_page_fails else [])]
+            assert len(result.urls) == 2 and result.expected_total == advertised
+            assert result.complete is not third_page_fails
+            assert result.failed_pages == ([third_page] if third_page_fails else [])
+        finally:
+            await source.close()
+
+    asyncio.run(verify())
+
+
+def test_pisocompartido_discovery_collapses_aliases_from_old_checkpoint(monkeypatch):
+    async def verify():
+        source = PisoCompartidoSource()
+        (root,) = source.discovery_urls
+        source.resumable_discovery = True
+        source.max_discovery_pages = 1
+        source.discovery_checkpoint = {
+            "version": 1,
+            "routes": [root],
+            "visited": [[root, root], [root + "2", root]],
+            "pending": [[root + page, root] for page in ("2/", "3", "3/")],
+        }
+        visits = []
+
+        async def request(url):
+            visits.append(url)
+            return f'<a href="/habitacion/1008164/">room</a><a href="{root}2">Anterior</a><a href="{root}3">Ordenar</a>'
+
+        monkeypatch.setattr(source, "request", request)
+        try:
+            result = await source.discover_listing_urls()
+            assert visits == [root + "3/"]
+            assert result.urls == {"https://www.pisocompartido.com/habitacion/1008164/"}
+            assert result.reached_last_page and result.continuation is None
+            assert not result.complete and result.failed_pages == ["continued_discovery_window"]
+        finally:
+            await source.close()
+
+    asyncio.run(verify())
+
+
 def test_fotocasa_discovery_reads_listing_urls_from_next_data_when_html_has_only_one_card_link():
     urls = [
         "https://www.fotocasa.es/es/compartir/vivienda/adeje/amueblado/100001/d",
@@ -816,6 +883,47 @@ def test_fotocasa_and_pisocompartido_use_their_own_detail_field_fallbacks():
     assert fotocasa["advertiser_name"] == "Agencia pública"
     assert piso["title"] == "Habitación PisoCompartido"
     assert piso["images"] == ["https://images.example.test/piso.jpg"]
+    assert piso["price_text"] == "640 € al mes"
+
+
+@pytest.mark.parametrize(("displayed", "currency", "offer_path", "expected_text", "expected_amount"), [
+    ("400 € <sub>/mes</sub>", "EUR", "/habitacion/1066161/", "400 € /mes", 400),
+    ("400 € <sub>/noche</sub>", "EUR", "/habitacion/1066161/", "400 € /noche", 400),
+    ("Desde 400 € <sub>/mes</sub>", "EUR", "/habitacion/1066161/", "Desde 400 € /mes", None),
+    ("400 € <sub>/mes</sub>", "USD", "/habitacion/1066161/", "30 €/mes", 30),
+    ("400 € <sub>/mes</sub>", "EUR", "/habitacion/1066162/", "30 €/mes", 30),
+    ("400 € <sub>/mes</sub>", "EUR", "http://[", "30 €/mes", 30),
+    ("400 €", "EUR", "/habitacion/1066161/", "30 €/mes", 30),
+    ("395 € <sub>/mes</sub>", "EUR", "/habitacion/1066161/", "30 €/mes", 30),
+])
+def test_pisocompartido_uses_same_advert_confirmed_price_over_ancillary_price(
+    displayed, currency, offer_path, expected_text, expected_amount,
+):
+    async def verify():
+        source = PisoCompartidoSource()
+        url = "https://www.pisocompartido.com/habitacion/1066161/"
+        product = {
+            "@type": "Product", "name": "Habitación individual", "description": "Habitación en alquiler",
+            "address": {"addressLocality": "La Laguna", "addressRegion": "Santa Cruz de Tenerife"},
+            "geo": {"latitude": 28.4874, "longitude": -16.321},
+            "offers": {"url": offer_path, "price": 400, "priceCurrency": currency},
+        }
+        document = (
+            f'<script type="application/ld+json">{json.dumps(product)}</script>'
+            '<h1>Habitación individual</h1><p>Precio de gastos: 30 €/mes</p>'
+            f'<span class="contPrecio"><span class="precio">{displayed}</span></span>'
+        )
+        try:
+            parsed = source.parse_listing(document, url)
+            assert parsed["price_text"] == expected_text
+            item = source.normalize_listing(parsed, url)
+            assert (item.price_amount if item else None) == expected_amount
+            if item and "/noche" in expected_text:
+                assert item.rental_mode == "holiday" and item.price_period == "night"
+        finally:
+            await source.close()
+
+    asyncio.run(verify())
 
 
 def test_alquiler_docente_sitemap_discovery_stays_with_target_room_adverts():

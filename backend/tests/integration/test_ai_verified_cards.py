@@ -207,8 +207,9 @@ async def test_over_budget_suggestions_preserve_other_conditions_and_exact_recei
         ("one_bedroom", "38001"), ("studio", "38038"), ("room", "38001"), ("one_bedroom", "38037"),
     ])
     current = (await query.sessions.get(subject, session_id)).intent
-    patch = housing_patch("Квартира на Тенерифе до 700 евро в месяц", current, query.sessions.vocabulary)
+    patch = housing_patch("Теперь квартира на Тенерифе до 700 евро в месяц", current, query.sessions.vocabulary)
     candidate = apply_patch(current, patch)
+    assert candidate.criteria.pets == current.criteria.pets
     operation = QuotaOperation(idempotency_key=uuid4(), channel="text", payload_sha256="a" * 64,
         session_id=session_id, expected_session_version=current.version)
     await query.sessions.ledger.reserve(subject, operation)
@@ -240,9 +241,14 @@ async def test_basic_catalog_query_includes_both_publishers_and_ranks_whole_unit
     sessions = SearchSessions(ledger, SessionPolicy(inactivity_seconds=600), IntentVocabulary(
         frozenset(), frozenset(), frozenset()))
     subject = QuotaSubject(kind="guest", id=uuid4())
-    current = (await sessions.create(subject, SessionCreate(rental_mode="long"))).intent
+    initial = (await sessions.create(subject, SessionCreate(rental_mode="long"))).intent
+    current = apply_patch(initial, housing_patch("Комната в Мадриде до 400 евро, с мебелью, коммунальные включены",
+        initial, sessions.vocabulary))
+    assert current.criteria.furnished and current.criteria.bills_included and current.criteria.budget
     now = datetime.now(UTC)
     async with SessionLocal.begin() as db:
+        await db.execute(update(AISearchSession).where(AISearchSession.id == current.session_id).values(
+            version=current.version, criteria=current.criteria.model_dump(mode="json", exclude_none=True)))
         owner = User(email="basic-catalog@example.test", password_hash="unused", name="Synthetic Host", role="host",
                      initials="SH", email_verified=True)
         db.add(owner)
@@ -266,16 +272,24 @@ async def test_basic_catalog_query_includes_both_publishers_and_ranks_whole_unit
                 last_success_at=observed, content_updated_at=observed))
     query = VerifiedCardSearch(pipeline, sessions, signing_key=b"p" * 32, public_catalog="primary")
     request = ListingCardSearchRequest(sort="price_asc", limit=2)
-    candidate = apply_patch(current, housing_patch("Ищу квартиру в Адехе", current, sessions.vocabulary))
+    candidate = apply_patch(current, housing_patch("Искать квартиру в Адехе", current, sessions.vocabulary))
+    assert candidate.criteria.budget is None
+    assert candidate.criteria.furnished is None and candidate.criteria.bills_included is None
     result = await query.query_candidate(subject, current, candidate, request)
     assert result.cards.total == 3
     assert {item.id for item in result.cards.items} == {str(studio.id), str(apartment.id)}
     assert result.cards.nextCursor
-    budget_phrase = "Только отдельная квартира в Адехе до 600 евро в месяц"
-    budgeted = apply_patch(current, housing_patch(budget_phrase, current, sessions.vocabulary))
-    only_room = await query.query_candidate(subject, current, budgeted, request)
-    assert only_room.cards.total == 1
-    assert [item.id for item in only_room.cards.items] == [str(room.id)]
+    for budget_phrase in ("искать квартиру до 700 евро в месяц в адехе", "Искать квартиру до 700 евро в Адехе",
+                          "Только отдельная квартира в Адехе до 600 евро в месяц"):
+        budgeted = apply_patch(current, housing_patch(budget_phrase, current, sessions.vocabulary))
+        assert budgeted.criteria.budget and budgeted.criteria.budget.value.period == "monthly"
+        only_room = await query.query_candidate(subject, current, budgeted, request)
+        assert only_room.cards.total == 1
+        assert [item.id for item in only_room.cards.items] == [str(room.id)]
+    housing = apply_patch(current, housing_patch("Искать жильё в Адехе", current, sessions.vocabulary))
+    assert housing.criteria.accommodation is None
+    all_types = await query.query_candidate(subject, current, housing, request.model_copy(update={"limit": 10}))
+    assert {item.id for item in all_types.cards.items} == {str(studio.id), str(apartment.id), str(room.id)}
     santa_cruz = apply_patch(current, housing_patch("Ищу комнату в Санта-Крус-де-Тенерифе", current, sessions.vocabulary))
     city_results = await query.query_candidate(subject, current, santa_cruz, request)
     assert [item.id for item in city_results.cards.items] == [str(other_city.id)]
