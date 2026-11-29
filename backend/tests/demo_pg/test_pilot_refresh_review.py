@@ -3,9 +3,9 @@
 import copy
 import importlib.util
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import select, text
@@ -13,7 +13,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from test_seed import seed_database as seed_database  # noqa: PLC0414 - pytest fixture export
 from test_seed import snapshot
 
-from app.models import Listing
+from app.core.ai_public_catalog import PUBLIC_CATALOG_OWNER_ID
+from app.models import ExternalListingSource, Listing, User
 from app.repositories.ai_verified_cards import SourceCoverageUnavailable
 from app.services.ai_erasure_journal import ErasureJournal
 from demo.entry import pipeline
@@ -343,6 +344,73 @@ async def test_all_whitelisted_public_fields_and_price_follow_receipt(seed_datab
                 )
                 == 28.42
             )
+    finally:
+        await engine.dispose()
+
+
+async def test_public_search_mirror_excludes_hidden_stale_and_protected_rows(seed_database):
+    engine, factory, _state, original, health, _incoming = await setup(seed_database)
+    spec = importlib.util.spec_from_file_location(
+        "public_export", Path(__file__).parents[3] / "deploy/ai-text-demo/export_public.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    now = datetime.now(UTC)
+    owner_id, native_id, external_id, stale_id, hidden_id = (uuid4() for _ in range(5))
+    try:
+        async with factory.begin() as session:
+            session.add(User(id=owner_id, email="synthetic@example.test", name="Synthetic Host", role="host"))
+            await session.flush()
+            for lid in (native_id, external_id, stale_id, hidden_id):
+                external = lid in {external_id, stale_id}
+                source_url = f"https://example.test/listings/{lid}"
+                session.add(Listing(id=lid, owner_user_id=owner_id, title="Synthetic public card", city="Adeje",
+                    province_code="38", area="Test", approximate_address="", street="Must not be exported",
+                    description="Must not be exported", rental_mode="long", room_type="Apartamento de 1 dormitorio",
+                    monthly_price=900, bedroom_count=1, published_at=now, is_external=external,
+                    status="hidden" if lid == hidden_id else "published",
+                    primary_source="Synthetic" if external else None, primary_source_url=source_url,
+                    external_image_urls=["https://example.test/image.jpg", "https://127.0.0.1/private.jpg"]))
+                await session.flush()
+                if external:
+                    session.add(ExternalListingSource(canonical_listing_id=lid, source_name="Synthetic",
+                        external_id=str(lid), source_url=source_url, fingerprint="0" * 64,
+                        last_success_at=now if lid == external_id else now - timedelta(hours=25)))
+        async with factory() as session:
+            receipt = await session.scalar(text(module.snapshot_statement(original, public_search=True)))
+        if isinstance(receipt, str):
+            receipt = json.loads(receipt)
+        rows = receipt["public_catalog"]["records"]
+        assert {UUID(row["id"]) for row in rows} == {native_id, external_id}
+        assert all("street" not in row and "description" not in row and "owner_user_id" not in row for row in rows)
+        # Simulate the isolated consumer database having no primary account/listing rows.
+        async with factory.begin() as session:
+            await session.execute(text("DELETE FROM listings WHERE owner_user_id=:owner"), {"owner": owner_id})
+            await session.execute(text("DELETE FROM users WHERE id=:owner"), {"owner": owner_id})
+        result = await refresh(factory, original, receipt, health=health)
+        assert result["public_search_records"] == 2 and result["provider_calls"] == 0
+        assert (await CatalogReadiness(pipeline(factory), health)())["catalog_ready"]
+        async with factory() as session:
+            for lid in (native_id, external_id):
+                row = await session.get(Listing, lid)
+                assert row.owner_user_id == PUBLIC_CATALOG_OWNER_ID and row.bedroom_count == 1 and row.description == ""
+                assert row.external_image_urls == ["https://example.test/image.jpg"]
+            mirrored_native = await session.get(Listing, native_id)
+            assert mirrored_native.primary_source_url is None
+            mirrored_external = await session.get(Listing, external_id)
+            assert mirrored_external.last_synced_at == now
+            assert mirrored_external.primary_source_url == f"https://example.test/listings/{external_id}"
+        receipt["public_catalog"]["records"] = [row for row in rows if UUID(row["id"]) == external_id]
+        await refresh(factory, original, receipt, health=health)
+        async with factory() as session:
+            assert await session.get(Listing, native_id) is None
+            assert await session.get(Listing, external_id) is not None
+            assert await session.get(Listing, UUID(original["records"][0]["listing"]["id"])) is not None
+        del receipt["public_catalog"]
+        await refresh(factory, original, receipt, health=health)
+        async with factory() as session:
+            assert await session.get(Listing, external_id) is None
+            assert await session.get(Listing, UUID(original["records"][0]["listing"]["id"])) is not None
     finally:
         await engine.dispose()
 

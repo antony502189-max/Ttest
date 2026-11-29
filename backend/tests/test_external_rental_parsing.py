@@ -305,6 +305,33 @@ def test_invalid_structured_studio_bedrooms_fail_closed():
     assert property_type({"property_type": "studio", "bedroom_count": "unknown", "title": "Estudio"}, "Pisos") is None
 
 
+@pytest.mark.parametrize(("structured_count", "analytics", "title"), [
+    ('"numberOfBedrooms": 1,', "{}", "Apartamento en alquiler"),
+    ('"numberOfBedrooms": 1,', '{"nHabitaciones":"unknown"}', "Apartamento en alquiler"),
+    ('"numberOfBedrooms": 1,', '{"nHabitaciones":"2"}', "Apartamento en alquiler"),
+    ("", '{"nHabitaciones":"1"}', "Apartamento en alquiler"),
+    ("", '{"nHabitaciones":"unknown"}', "Apartamento de 1 dormitorio"),
+])
+def test_pisos_uses_analytics_bedrooms_only_as_a_valid_fallback(structured_count, analytics, title):
+    source = PisosSource()
+    source.scope_key = "province:Madrid"
+    url = "https://www.pisos.com/alquilar/piso-madrid-123456/"
+    document = f"""
+      <script type="application/ld+json">{{
+        "@type": "Apartment", "name": "{title}", "description": "Oferta disponible.",
+        {structured_count}
+        "address": {{"addressLocality": "Madrid", "addressRegion": "Madrid", "addressCountry": "ES"}}
+      }}</script>
+      <div class="jsPriceValue">950 €/mes</div>
+      <span id="vtmExtraVars" data-var='{analytics}'></span>
+    """
+    try:
+        item = source.normalize_listing(source.parse_listing(document, url), url)
+        assert item is not None and (item.room_type, item.bedroom_count) == (ONE_BEDROOM, 1)
+    finally:
+        asyncio.run(source.close())
+
+
 def test_residential_text_prohibiting_tourist_use_is_not_holiday():
     price = rental_price(
         {"title": "Estudio de temporada", "description": "No alquiler vacacional"}, "Pisos", 800, "month"

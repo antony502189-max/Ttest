@@ -12,11 +12,11 @@ def municipality_aliases(name):
         parts = [value.strip() for value in part.split(',')]
         aliases.append(part.strip())
         if len(parts) == 2:
-            aliases.extend([f'{parts[1]} {parts[0]}', parts[0]])
+            aliases.extend([f'{parts[1]} {parts[0]}', f'{parts[0]} ({parts[1]})', parts[0]])
     if name == 'San Cristóbal de La Laguna':
         aliases.extend(['La Laguna', 'San Cristóbal de Laguna'])
     if name == 'Santa Cruz de Tenerife':
-        aliases.append('Santa Cruz')
+        aliases.extend(['Santa Cruz', 'Santa Cruz de Tenerife Capital'])
     return aliases
 
 

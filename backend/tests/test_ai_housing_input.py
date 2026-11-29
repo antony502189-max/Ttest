@@ -51,6 +51,7 @@ def test_english_renter_prefix_never_discards_unsupported_conditions(text):
     ("habitación hasta 700 euros", "budget_period"),
     ("a room under 700 dollars per month", "budget"),
     ("комната в Неведомске", "location"),
+    ("хочу квартиру в Одессе", "location"),
     ("квартиру с двумя спальнями до 700 евро в месяц", "accommodation"),
     ("комната с животными экзотических видов", "unsupported"),
     ("a room with pets requiring approval", "unsupported"),
@@ -88,6 +89,43 @@ def test_housing_alternatives_share_the_same_budget(text):
     assert result.budget.value.period == "monthly"
 
 
+@pytest.mark.parametrize("phrase", [
+    "квартира в Адехе",
+    "ищу только отдельную квартиру в Адехе",
+    "только отдельная квартира в Адехе",
+    "отдельные квартиры в Адехе",
+    "целая квартира в Адехе",
+    "find an apartment in Adeje",
+    "find only a whole apartment in Adeje",
+    "busco un piso en Adeje",
+    "busco solo un piso entero en Adeje",
+])
+def test_apartment_queries_include_rooms_without_budget(phrase):
+    criteria = housing_patch(phrase, state(), VOCAB).set
+    assert criteria.geography.value.municipality_code == "38001"
+    assert criteria.accommodation.value.alternatives == ("apartment", "room", "shared_room")
+    assert criteria.budget is None
+
+
+def test_apartment_or_room_preserves_explicit_alternatives():
+    criteria = housing_patch("квартира или комната в Адехе", state(), VOCAB).set
+    assert criteria.accommodation.value.alternatives == ("apartment", "room")
+
+
+@pytest.mark.parametrize("remove_budget", ["без бюджета", "without a budget", "sin presupuesto"])
+def test_dialogue_preserves_existing_budget_until_it_is_removed(remove_budget):
+    initial = state()
+    query = "квартира в Адехе до 1000 евро в месяц"
+    seeded = apply_patch(initial, housing_patch(query, initial, VOCAB))
+    refined = apply_patch(seeded, housing_patch("теперь в Мадриде", seeded, VOCAB))
+    assert refined.criteria.budget == seeded.criteria.budget
+    assert refined.criteria.geography.value.municipality_code == "28079"
+    relaxed = apply_patch(refined, housing_patch(remove_budget, refined, VOCAB))
+    assert relaxed.criteria.budget is None
+    assert relaxed.criteria.accommodation == refined.criteria.accommodation
+    assert relaxed.criteria.geography == refined.criteria.geography
+
+
 def test_dates_conflict_has_actionable_reason_after_followup():
     current = state()
     current = apply_patch(current, housing_patch("studio in Madrid, from 2026-12-02 to 2026-12-06", current, VOCAB))
@@ -104,7 +142,7 @@ def test_tenerife_transcript_keeps_conditions_despite_mobile_formatting(place):
     current = state({"rental_mode": {"strength": "hard", "value": "long"}})
     patch = housing_patch(f"найти квартиру до 700 евро в месяц на {place}", current, VOCAB)
     assert patch.set.geography.value.island == "tenerife"
-    assert patch.set.accommodation.value.kind == "apartment"
+    assert patch.set.accommodation.value.alternatives == ("apartment", "room", "shared_room")
     assert patch.set.budget.value.amount == "700"
 
 

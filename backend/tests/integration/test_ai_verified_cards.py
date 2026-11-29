@@ -113,6 +113,11 @@ async def setup(rental_mode, *, price=None, vocabulary=None, count=4, positions=
         session.add(owner)
         await session.flush()
         listings = [await _seed_listing_with_gallery(session, owner, rental_mode, str(i)) for i in range(count)]
+        if housing is not None:
+            from app.rental_classification import ONE_BEDROOM, ROOM, STUDIO
+            categories = {"one_bedroom": ONE_BEDROOM, "studio": STUDIO, "room": ROOM}
+            for listing, (category, _) in zip(listings, housing, strict=True):
+                listing.room_type = categories[category]
         if positions is not None:
             from app.repositories.listings import point
             for listing, (longitude, latitude) in zip(listings, positions, strict=True):
@@ -189,8 +194,8 @@ async def test_customer_transcript_filters_verified_cards_after_intent_roundtrip
     restored = SearchIntent.model_validate_json(candidate.model_dump_json(exclude_none=True))
     assert restored == candidate
     result = await query.query_candidate(subject, current, restored, ListingCardSearchRequest())
-    assert result.cards.total == 2
-    assert {card.id for card in result.cards.items} == {str(ids[0]), str(ids[1])}
+    assert result.cards.total == 3
+    assert {card.id for card in result.cards.items} == {str(ids[0]), str(ids[1]), str(ids[2])}
 
 
 async def test_over_budget_suggestions_preserve_other_conditions_and_exact_receipt():
@@ -215,12 +220,74 @@ async def test_over_budget_suggestions_preserve_other_conditions_and_exact_recei
 
     nearby = await query.suggest_budget(subject, receipt.result_ref)
     assert nearby and nearby.intent_hash == exact.intent_hash
-    assert [card.id for card in nearby.cards.items] == [str(ids[1])]
+    assert [card.id for card in nearby.cards.items] == [str(ids[1]), str(ids[2])]
     assert nearby.budget_prices[0].matched_amount == 720
     stored = await query.sessions.result(subject, receipt.result_ref)
     assert stored.count == 0 and stored.intent == candidate
     async with SessionLocal() as session:
         assert await session.scalar(select(func.sum(AIUsageDay.used))) == 1
+
+
+async def test_basic_catalog_query_includes_both_publishers_and_ranks_whole_units_first():
+    from app.rental_classification import ONE_BEDROOM, ROOM, STUDIO
+    from app.schemas.ai_search_intent import SessionCreate, apply_patch
+    from app.schemas.listings import ListingMapRequest
+    from app.services.ai_housing_catalog import housing_pipeline
+    from app.services.ai_housing_input import housing_patch
+
+    pipeline = housing_pipeline(SessionLocal, resolver_version="public-test.v1")
+    ledger = QuotaLedger(SessionLocal, LeasePolicy(reservation_seconds=60, running_seconds=60, recovery_grace_seconds=30))
+    sessions = SearchSessions(ledger, SessionPolicy(inactivity_seconds=600), IntentVocabulary(
+        frozenset(), frozenset(), frozenset()))
+    subject = QuotaSubject(kind="guest", id=uuid4())
+    current = (await sessions.create(subject, SessionCreate(rental_mode="long"))).intent
+    now = datetime.now(UTC)
+    async with SessionLocal.begin() as db:
+        owner = User(email="basic-catalog@example.test", password_hash="unused", name="Synthetic Host", role="host",
+                     initials="SH", email_verified=True)
+        db.add(owner)
+        await db.flush()
+        studio, apartment, room, stale, other_city, _holiday = [
+            await _seed_listing_with_gallery(db, owner, mode, name)
+            for name, mode in (("studio", "long"), ("apartment", "long"), ("room", "long"),
+                               ("stale", "long"), ("wrong-city", "long"), ("holiday", "holiday"))
+        ]
+        studio.room_type = STUDIO
+        apartment.room_type = stale.room_type = ONE_BEDROOM
+        room.room_type = ROOM
+        room.monthly_price = 500
+        other_city.city = "santa_cruz_de_tenerife_capital"
+        other_city.province_code = "38"
+        room.is_external = apartment.is_external = stale.is_external = True
+        for listing, observed in ((room, now), (apartment, now), (stale, now - timedelta(days=2))):
+            db.add(ExternalListingSource(source_name="synthetic", external_id=str(listing.id),
+                source_url=f"https://example.invalid/{listing.id}", canonical_listing_id=listing.id,
+                fingerprint=digest(str(listing.id)), raw_payload={}, normalized_payload={}, current_status="active",
+                last_success_at=observed, content_updated_at=observed))
+    query = VerifiedCardSearch(pipeline, sessions, signing_key=b"p" * 32, public_catalog="primary")
+    request = ListingCardSearchRequest(sort="price_asc", limit=2)
+    candidate = apply_patch(current, housing_patch("Ищу квартиру в Адехе", current, sessions.vocabulary))
+    result = await query.query_candidate(subject, current, candidate, request)
+    assert result.cards.total == 3
+    assert {item.id for item in result.cards.items} == {str(studio.id), str(apartment.id)}
+    assert result.cards.nextCursor
+    budget_phrase = "Только отдельная квартира в Адехе до 600 евро в месяц"
+    budgeted = apply_patch(current, housing_patch(budget_phrase, current, sessions.vocabulary))
+    only_room = await query.query_candidate(subject, current, budgeted, request)
+    assert only_room.cards.total == 1
+    assert [item.id for item in only_room.cards.items] == [str(room.id)]
+    santa_cruz = apply_patch(current, housing_patch("Ищу комнату в Санта-Крус-де-Тенерифе", current, sessions.vocabulary))
+    city_results = await query.query_candidate(subject, current, santa_cruz, request)
+    assert [item.id for item in city_results.cards.items] == [str(other_city.id)]
+    async with SessionLocal.begin() as db:
+        await db.execute(update(AISearchSession).where(AISearchSession.id == current.session_id).values(
+            version=candidate.version, criteria=candidate.criteria.model_dump(mode="json", exclude_none=True)))
+    next_page = await query.search_owned(subject, current.session_id, candidate.version,
+        request.model_copy(update={"cursor": result.cards.nextCursor}))
+    assert [item.id for item in next_page.cards.items] == [str(room.id)]
+    viewport = ListingMapRequest(west=-17, south=28, east=-16, north=29, zoom=14)
+    matched_map = await query.map_owned(subject, current.session_id, candidate.version, viewport)
+    assert {item.id for item in matched_map.map.items} == {str(studio.id), str(apartment.id), str(room.id)}
 
 
 async def test_explicit_foreground_cohort_filters_before_coverage_count_limit_map_and_cursor():

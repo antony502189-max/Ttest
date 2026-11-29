@@ -22,6 +22,7 @@ from app.services.ai_pisocompartido_housing import minimize_source, prepare_hous
 from demo.entry import pipeline
 from demo.seed_state import CARD_FIELDS, timestamp, validated_snapshot
 from pilot.catalog_health import CatalogHealth, cohort_hash
+from pilot.public_catalog import invalidate, reconcile
 
 
 async def noop(_phase, _index):
@@ -86,6 +87,8 @@ async def refresh(factory, original, incoming, *, health, token=None, checkpoint
                 state = health._read()
                 if state["token"] != token or state["phase"] != "refreshing":
                     raise ValueError("PILOT_REFRESH_FENCED")
+            incoming = dict(incoming)
+            public_catalog = incoming.pop("public_catalog", None)
             records, removed = receipt(original, incoming)
             captured = timestamp(incoming["snapshot_at"])
             original_sources = {UUID(r["source"]["id"]): r["source"] for r in original["records"]}
@@ -153,6 +156,13 @@ async def refresh(factory, original, incoming, *, health, token=None, checkpoint
                     card.status = "draft"
                     row.current_status = "inactive"
                     await session.execute(delete(AiQueryProof).where(AiQueryProof.canonical_listing_id == lid))
+                mirrored = None
+                if public_catalog is None:
+                    await invalidate(session)
+                else:
+                    mirrored = await reconcile(session, public_catalog, {
+                        UUID(record["listing"]["id"]) for record in original["records"]
+                    }, captured)
             await checkpoint("source_commit", 0)
             for lid, _ in removed:
                 await facts.reconcile_listing(lid)
@@ -205,6 +215,7 @@ async def refresh(factory, original, incoming, *, health, token=None, checkpoint
                 "generation": health._read()["generation"],
                 "provider_calls": 0,
                 "reseed": False,
+                **({"public_search_records": mirrored} if mirrored is not None else {}),
             }
         except BaseException:
             if token is not None:

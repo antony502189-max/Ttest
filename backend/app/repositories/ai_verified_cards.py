@@ -14,14 +14,17 @@ discover rows newly eligible or moved before the seek point. No stale card is
 kept merely to preserve an earlier page's total or order.
 """
 from dataclasses import dataclass, replace
+from datetime import timedelta
 from decimal import ROUND_DOWN, Decimal
 from math import isfinite
+from typing import Literal
 from uuid import UUID
 
 from geoalchemy2 import Geometry
 from geoalchemy2.functions import ST_X, ST_Y
-from sqlalchemy import and_, cast, select, text
+from sqlalchemy import and_, cast, func, literal, or_, select, text
 
+from ..core.ai_public_catalog import PUBLIC_CATALOG_OWNER_ID, PUBLIC_CATALOG_SNAPSHOT_MAX_AGE_SECONDS
 from ..models import CatalogState, ExternalListingSource, Listing
 from ..models.ai_query_proof import AiQueryProof
 from ..schemas.ai_listing_facts import digest
@@ -35,7 +38,12 @@ from ..schemas.listings import (
 )
 from ..services.ai_card_cursors import AICardCursors
 from ..services.ai_hard_matching import HardMatchPlan, compile_hard_match
-from .ai_card_values import current_card_values_predicate
+from .ai_card_values import (
+    apartment_result_priority,
+    current_card_values_predicate,
+    is_public_catalog_intent,
+    public_catalog_values_predicate,
+)
 from .ai_fact_pipeline import FactPipeline
 from .ai_fact_population import fact_population_signature
 from .ai_fact_quality import source_freshness_predicate
@@ -87,9 +95,12 @@ class SourceCoverageUnavailable(ValueError):
     pass
 
 
+PublicCatalogAuthority = Literal["primary", "guest_snapshot"]
+
+
 class VerifiedCardSearch:
     def __init__(self, pipeline: FactPipeline, sessions: SearchSessions, *, signing_key: bytes,
-                 source_ids: tuple[UUID, ...] | None = None):
+                 source_ids: tuple[UUID, ...] | None = None, public_catalog: PublicCatalogAuthority | None = None):
         if sessions.ledger.sessions is not pipeline.sessions:
             raise ValueError("query and owned sessions must share the same database session factory")
         self.pipeline, self.sessions = pipeline, sessions
@@ -98,6 +109,14 @@ class VerifiedCardSearch:
                 or any(type(value) is not UUID for value in source_ids) or len(set(source_ids)) != len(source_ids)):
             raise ValueError("explicit bounded source cohort required")
         self.source_ids = tuple(sorted(source_ids)) if source_ids is not None else None
+        if public_catalog not in (None, "primary", "guest_snapshot") or (
+            public_catalog is not None and pipeline.operating_policy is None
+        ):
+            raise ValueError("public catalog search requires configured freshness policy and authority")
+        self.public_catalog = public_catalog
+
+    def _catalog_authority(self, intent: SearchIntent) -> PublicCatalogAuthority | None:
+        return self.public_catalog if is_public_catalog_intent(intent) else None
 
     def _base(self, payload):
         base = apply_search_filters(visible_query(), payload)
@@ -107,6 +126,15 @@ class VerifiedCardSearch:
             base = base.where(Listing.id.in_(select(ExternalListingSource.canonical_listing_id).where(
                 ExternalListingSource.id.in_(self.source_ids))))
         return _materialized_candidates(base)
+
+    def _filtered(self, payload, intent: SearchIntent, compiled: HardMatchPlan):
+        authority = self._catalog_authority(intent)
+        if authority is not None:
+            base = apply_search_filters(visible_query(), payload)
+            return base.where(published_catalog_intent_predicate(self.pipeline, intent, compiled, authority))
+        base = self._base(payload)
+        return base.where(_verified_intent_predicate(self.pipeline, intent, compiled,
+            cohort_scope=_candidate_cohorts(base, self.pipeline)))
 
     async def search_owned(self, subject: QuotaSubject, session_id: UUID, expected_version: int,
                            payload: ListingCardSearchRequest) -> VerifiedCardResult:
@@ -131,7 +159,7 @@ class VerifiedCardSearch:
             if intent_hash(owned) != intent_hash(current):
                 raise SessionError("SESSION_VERSION_CONFLICT")
             self.sessions.vocabulary.validate(candidate.criteria)
-            if self.pipeline.operating_policy is not None:
+            if self.pipeline.operating_policy is not None and self._catalog_authority(candidate) is None:
                 # Check coverage independently of the requested constraints:
                 # zero matches is meaningful only with usable source evidence.
                 base = self._base(payload)
@@ -183,26 +211,29 @@ class VerifiedCardSearch:
         compiled = compile_hard_match(intent, self.pipeline.vocabulary)
         normalized_hash = intent_hash(intent)
         catalog = await session.scalar(select(CatalogState.version).where(CatalogState.id == 1))
-        facts = await session.scalar(select(fact_population_signature()))
-        if facts is None:
-            raise RuntimeError("fact-catalog population state is missing")
-        proofs = await session.scalar(select(proof_population_signature(
-            resolver_version=self.pipeline.resolver_version, vocabulary_hash=self.pipeline.vocabulary_hash)))
-        if proofs is None:
-            raise RuntimeError("prepared-proof population state is missing")
+        authority = self._catalog_authority(intent)
+        if authority is None:
+            facts = await session.scalar(select(fact_population_signature()))
+            if facts is None:
+                raise RuntimeError("fact-catalog population state is missing")
+            proofs = await session.scalar(select(proof_population_signature(
+                resolver_version=self.pipeline.resolver_version, vocabulary_hash=self.pipeline.vocabulary_hash)))
+            if proofs is None:
+                raise RuntimeError("prepared-proof population state is missing")
+            evidence_context = {"facts": facts, "proofs": proofs, "resolver": self.pipeline.resolver_version,
+                "vocabulary": self.pipeline.vocabulary_hash, "proof_contract": PROOF_CONTRACT_VERSION,
+                **({"source_cohort": [str(value) for value in self.source_ids]} if self.source_ids is not None else {})}
+        else:
+            evidence_context = {"public_catalog": authority}
         context = digest({"subject": [subject.kind, str(subject.id)], "intent": normalized_hash,
-            "filters": _cursor_fingerprint(payload), "catalog": catalog,
-            "facts": facts, "proofs": proofs, "resolver": self.pipeline.resolver_version,
-            "vocabulary": self.pipeline.vocabulary_hash, "proof_contract": PROOF_CONTRACT_VERSION,
-            **({"source_cohort": [str(value) for value in self.source_ids]} if self.source_ids is not None else {})})
+            "filters": _cursor_fingerprint(payload), "catalog": catalog, **evidence_context})
         raw_cursor = self.cursors.decode(payload.cursor, context)
         payload = payload.model_copy(update={"cursor": raw_cursor})
         # EXISTS preserves one catalog row per listing and the existing
         # commercial ordering/gallery/redirect pipeline. No post-page filter.
-        base = self._base(payload)
-        filtered = base.where(_verified_intent_predicate(self.pipeline, intent, compiled,
-            cohort_scope=_candidate_cohorts(base, self.pipeline)))
-        cards = await _search_filtered_cards(session, payload, filtered, _cursor_fingerprint(payload))
+        filtered = self._filtered(payload, intent, compiled)
+        cards = await _search_filtered_cards(session, payload, filtered, _cursor_fingerprint(payload),
+            priority=apartment_result_priority(intent))
         cards = cards.model_copy(update={"nextCursor": self.cursors.encode(cards.nextCursor, context),
                                          "previousCursor": self.cursors.encode(cards.previousCursor, context)})
         budget_prices: tuple[VerifiedBudgetPrice, ...] = ()
@@ -259,8 +290,7 @@ class VerifiedCardSearch:
         await configure_ai_query(session)
         bounded = payload.model_copy(update={"minLatitude": payload.south, "maxLatitude": payload.north,
                                              "minLongitude": payload.west, "maxLongitude": payload.east})
-        base = self._base(bounded)
-        filtered = base.where(verified_intent_predicate(self.pipeline, intent, cohort_scope=_candidate_cohorts(base, self.pipeline)))
+        filtered = self._filtered(bounded, intent, compile_hard_match(intent, self.pipeline.vocabulary))
         return VerifiedMapResult(await _search_filtered_map(session, payload, filtered), intent_hash(intent))
 
 
@@ -288,6 +318,26 @@ def verified_coverage_predicate(pipeline: FactPipeline, intent: SearchIntent, *,
         conditions.extend((source_freshness_predicate(Listing.__table__.c.id, plan, pipeline.operating_policy),
                            proof_age_predicate(Listing.id)))
     return and_(*conditions)
+
+
+def published_catalog_intent_predicate(pipeline: FactPipeline, intent: SearchIntent, plan: HardMatchPlan,
+                                       authority: PublicCatalogAuthority):
+    """Current structured listing fields, behind the caller's existing public visibility query."""
+    policy = pipeline.operating_policy
+    if policy is None or not is_public_catalog_intent(intent):
+        raise ValueError("unsupported public catalog criteria or freshness policy")
+    current_source = source_freshness_predicate(Listing.__table__.c.id, plan, policy)
+    eligible = public_catalog_values_predicate(intent)
+    if authority == "guest_snapshot":
+        # The isolated mirror copies only active imports that passed the primary
+        # freshness check. The observed timestamp still expires between refreshes.
+        now = func.statement_timestamp()
+        current_source = or_(current_source, and_(Listing.owner_user_id == PUBLIC_CATALOG_OWNER_ID,
+                    Listing.last_synced_at <= now, Listing.last_synced_at >= now - literal(policy.max_age(plan))))
+        snapshot_age = literal(timedelta(seconds=PUBLIC_CATALOG_SNAPSHOT_MAX_AGE_SECONDS))
+        eligible = and_(eligible, or_(Listing.owner_user_id != PUBLIC_CATALOG_OWNER_ID,
+            and_(Listing.updated_at <= now, Listing.updated_at >= now - snapshot_age)))
+    return and_(eligible, or_(Listing.is_external.is_(False), current_source))
 
 
 def _materialized_candidates(base):

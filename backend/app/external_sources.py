@@ -24,7 +24,7 @@ from .core.browser_network import (
 )
 from .core.config import get_settings
 from .core.media_limits import MAX_LISTING_PHOTOS
-from .rental_classification import bedroom_count, property_type, rental_price
+from .rental_classification import bedroom_count, property_type, rental_price, structured_bedroom_count
 from .services.rental_price_limit import exact_euro_amount, long_term_price_allowed
 from .spain_provinces import canonical_province, coordinates_in_spain, scope_province, spain_country
 
@@ -2044,7 +2044,9 @@ class PisosSource(ExternalListingSource):
         if facts:
             try:
                 metadata = json.loads(html.unescape(facts.group('value')))
-                data['bedroom_count'] = metadata.get('nHabitaciones')
+                reported_bedrooms = structured_bedroom_count(metadata.get('nHabitaciones'))
+                if structured_bedroom_count(data.get('bedroom_count')) is None and reported_bedrooms is not None:
+                    data['bedroom_count'] = reported_bedrooms
             except (json.JSONDecodeError, AttributeError):
                 pass
         if path.startswith('/alquilar/estudio-'):

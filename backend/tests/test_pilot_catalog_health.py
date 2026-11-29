@@ -106,11 +106,13 @@ def test_host_failure_closes_catalog_exports_redacted_alert_and_rerun_recovers(t
         assert not any("provider" in str(item) for item in argv)
         if "synthetic-export" in argv:
             assert health._read()["phase"] == "refreshing"
+            assert "--public-search" in argv
             if fail and stage == "export":
                 raise RuntimeError("PRIVATE_CANARY")
             return "READ ONLY FIXTURE SQL"
         if module.PRIMARY in argv:
-            return json.dumps({"schema": "pilot-cohort.v2", "records": []})
+            return json.dumps({"schema": "pilot-cohort.v2", "records": [],
+                "public_catalog": {"schema_version": "pilot-public-catalog.v1", "records": []}})
         if "synthetic-updater" in argv:
             if fail and stage == "apply":
                 raise RuntimeError("PRIVATE_CANARY")

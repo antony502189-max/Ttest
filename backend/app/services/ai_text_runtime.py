@@ -13,7 +13,7 @@ from ..api.v1.ai_search import AISearchRuntime
 from ..repositories.ai_fact_pipeline import FactPipeline
 from ..repositories.ai_search_quota import QuotaLedger
 from ..repositories.ai_search_sessions import IntentVocabulary, SearchSessions, SessionPolicy
-from ..repositories.ai_verified_cards import VerifiedCardSearch
+from ..repositories.ai_verified_cards import PublicCatalogAuthority, VerifiedCardSearch
 from ..schemas.ai_search_quota import LeasePolicy
 from .ai_erasure_journal import configured_journal, replay_erasure
 from .ai_guest_tokens import GuestTokens
@@ -30,7 +30,8 @@ def assemble_text_runtime(*, pipeline: FactPipeline, parser: IntentPatchParser,
                           session_policy: SessionPolicy, guests: GuestTokens,
                           cursor_key: bytes, http_policy: AIHTTPPolicy,
                           origins: frozenset[str], max_body_bytes: int,
-                          execution_seconds: float, source_ids: tuple[UUID, ...] | None = None) -> AISearchRuntime:
+                          execution_seconds: float, source_ids: tuple[UUID, ...] | None = None,
+                          public_catalog: PublicCatalogAuthority | None = None) -> AISearchRuntime:
     """Connect the existing UI API, durable quota, parser and verified SQL reads.
 
     Construction does no database/Redis/provider IO and does not modify app.main.
@@ -47,7 +48,8 @@ def assemble_text_runtime(*, pipeline: FactPipeline, parser: IntentPatchParser,
     sessions = SearchSessions(QuotaLedger(pipeline.sessions, lease_policy), session_policy,
         IntentVocabulary(vocabulary.amenity_codes, vocabulary.catalog_other_codes,
                          vocabulary.municipality_zones), require_auth_owner=True)
-    cards = VerifiedCardSearch(pipeline, sessions, signing_key=cursor_key, source_ids=source_ids)
+    cards = VerifiedCardSearch(pipeline, sessions, signing_key=cursor_key, source_ids=source_ids,
+                               public_catalog=public_catalog)
     execution = TextSearchExecution(sessions, parser, OperatingAttemptGate(limiter), cards,
                                     total_budget_seconds=execution_seconds)
     return AISearchRuntime(sessions, cards, execution, guests, OperatingHTTPGate(limiter),

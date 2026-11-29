@@ -107,7 +107,7 @@ def configured_registered_runtime(factory):
         session_policy=SessionPolicy(inactivity_seconds=86400),
         guests=GuestTokens(key=ip_key, policy=GuestPolicy(ttl_seconds=86400)), cursor_key=cursor_key,
         http_policy=AIHTTPPolicy(24.5, 3, (), origin), origins=frozenset({origin}), max_body_bytes=32768,
-        execution_seconds=15, source_ids=source_ids)
+        execution_seconds=15, source_ids=source_ids, public_catalog="primary")
     # Voice assets must be explicitly provisioned and reviewed separately. Never
     # download on startup or enable an audio endpoint with missing local assets.
     python = _file("AI_REGISTERED_ASR_PYTHON", 100_000_000)

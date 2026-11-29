@@ -134,6 +134,7 @@ def main(argv=None):
                     "--cohort",
                     "/demo-input/catalog.json",
                     "--sql-only",
+                    "--public-search",
                 ]
             )
             incoming = run(
@@ -153,6 +154,7 @@ def main(argv=None):
                 value.get("schema") != "pilot-cohort.v2"
                 or not isinstance(value.get("records"), list)
                 or not 0 <= len(value["records"]) <= 20
+                or not isinstance(value.get("public_catalog"), dict)
             ):
                 raise ValueError("PILOT_REFRESH_RECEIPT_INVALID")
             summary = run(

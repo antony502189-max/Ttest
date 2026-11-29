@@ -40,14 +40,18 @@ _UNITS = re.compile(
 _SALES = re.compile(r"\b(?:venta|comprar|se vende|for sale|sale)\b")
 
 
+def structured_bedroom_count(value: Any) -> int | None:
+    try:
+        number = int(str(value))
+    except ValueError:
+        return None
+    return number if 0 <= number <= 100 else None
+
+
 def bedroom_count(data: dict[str, Any]) -> int | None:
     value = data.get("bedroom_count")
     if value is not None:
-        try:
-            number = int(str(value))
-            return number if 0 <= number <= 100 else None
-        except ValueError:
-            return None
+        return structured_bedroom_count(value)
     corpus = folded(f"{data.get('title', '')} {data.get('description', '')}")
     counts = {
         int(x) if x.isdigit() else {"un": 1, "una": 1, "dos": 2, "tres": 3, "cuatro": 4, "cinco": 5}[x]

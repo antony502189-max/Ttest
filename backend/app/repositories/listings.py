@@ -25,6 +25,7 @@ from geoalchemy2.functions import (
 from sqlalchemy import Float, Select, and_, case, cast, false, func, literal, or_, select, union_all, update
 from sqlalchemy.dialects.postgresql import aggregate_order_by, insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
 from ..core.config import get_settings
 from ..core.media_limits import MAX_LISTING_PHOTOS
@@ -335,32 +336,42 @@ def owned_query() -> Select:
     )
 
 
+def municipality_filter(codes: tuple[str, ...]):
+    from ..spain_municipalities import (
+        CITY_ACCENTS,
+        CITY_BASE_LETTERS,
+        MUNICIPALITIES,
+        municipality_aliases,
+        normalized_municipality,
+        unique_municipality_aliases,
+    )
+    from ..spain_provinces import province_code_expression
+
+    by_province: dict[str, set[str]] = {}
+    unique = set()
+    for code in codes:
+        name = MUNICIPALITIES.get(code)
+        if name is None:
+            continue
+        by_province.setdefault(code[:2], set()).update(
+            normalized_municipality(alias) for alias in municipality_aliases(name)
+        )
+        unique.update(unique_municipality_aliases(code))
+    province = province_code_expression()
+    city = func.trim(func.regexp_replace(
+        func.translate(func.lower(Listing.city), CITY_ACCENTS, CITY_BASE_LETTERS), r"[ _]+", " ", "g",
+    ))
+    return or_(false(), *(and_(province == code, city.in_(sorted(aliases))) for code, aliases in by_province.items()),
+               and_(province.is_(None), city.in_(sorted(unique))))
+
+
 def apply_search_filters(query: Select, payload: ListingSearchRequest) -> Select:
     price = primary_price_expression()
     bedrooms = bedroom_count_expression()
     # Autonomous-community queries are spatial; never use the display name
     # as a literal city/area substring (Cataluña must include Barcelona).
     if payload.municipalityCode:
-        from ..spain_municipalities import (
-            CITY_ACCENTS,
-            CITY_BASE_LETTERS,
-            MUNICIPALITIES,
-            municipality_aliases,
-            normalized_municipality,
-            unique_municipality_aliases,
-        )
-        from ..spain_provinces import province_code_expression
-        name = MUNICIPALITIES.get(payload.municipalityCode)
-        if name is None:
-            query = query.where(false())
-        else:
-            province = province_code_expression()
-            city = func.trim(func.translate(func.lower(Listing.city), CITY_ACCENTS, CITY_BASE_LETTERS))
-            query = query.where(or_(
-                and_(province == payload.municipalityCode[:2], city.in_(
-                    [normalized_municipality(alias) for alias in municipality_aliases(name)])),
-                and_(province.is_(None), city.in_(unique_municipality_aliases(payload.municipalityCode))),
-            ))
+        query = query.where(municipality_filter((payload.municipalityCode,)))
     elif payload.provinceCode:
         from ..spain_provinces import province_code_expression
         query = query.where(province_code_expression() == payload.provinceCode)
@@ -666,11 +677,14 @@ async def search_public_cards(session: AsyncSession, payload: ListingCardSearchR
 
 async def _search_filtered_cards(
     session: AsyncSession, payload: ListingCardSearchRequest, filtered: Select, fingerprint: str,
+    *, priority: ColumnElement[int] | None = None,
 ) -> ListingCardSearchResponse:
     """Shared card rendering/order; callers supply ALL eligibility before count."""
     count_query = filtered.with_only_columns(Listing.id).order_by(None).subquery()
     total = await session.scalar(select(func.count()).select_from(count_query)) or 0
     components = _card_sort_components(payload.sort, payload.favoriteIds)
+    if priority is not None:
+        components.insert(0, (priority, True))
     direction = "after"
     if payload.cursor:
         values, direction = _decode_cursor(payload.cursor, fingerprint, len(components))
